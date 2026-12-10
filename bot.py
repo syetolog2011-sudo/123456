@@ -83,6 +83,24 @@ def init_db():
             )
             """
         )
+        # Автоматическое добавление недостающих колонок в существующую БД
+        existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+        migrations = {
+            "username": "TEXT",
+            "full_name": "TEXT",
+            "balance": "REAL DEFAULT 0",
+            "vpn_key": "TEXT",
+            "vpn_uuid": "TEXT",
+            "panel_name": "TEXT",
+            "sub_end": "TEXT",
+            "trial_used": "INTEGER DEFAULT 0",
+            "referrer_id": "INTEGER",
+            "created_at": "TEXT",
+        }
+        for col, col_type in migrations.items():
+            if col not in existing_cols:
+                conn.execute(f"ALTER TABLE users ADD COLUMN {col} {col_type}")
+
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS admins (
