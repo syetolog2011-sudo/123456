@@ -23,6 +23,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    URLInputFile,
 )
 from dotenv import load_dotenv
 
@@ -36,11 +37,26 @@ PANEL_API_KEY = os.getenv(
     "ceb255b0e0ac47adb5dda7823395975d02e68e2296ca4b1aa7060d9692a91230",
 ).strip()
 
+# Прямая ссылка на ветку репозитория GitHub, куда загружаются картинки меню
+GITHUB_RAW_BASE = os.getenv(
+    "GITHUB_RAW_BASE",
+    "https://raw.githubusercontent.com/syetolog2011-sudo/123456/main",
+).strip().rstrip("/")
+
+MENU_IMAGES = {
+    "main_menu": "main_menu.jpg",
+    "trial": "trial.jpg",
+    "buy": "buy.jpg",
+    "my_subs": "my_subs.jpg",
+    "topup": "topup.jpg",
+    "promo": "promo.jpg",
+    "ref": "ref.jpg",
+}
+
 REQUIRED_CHANNEL = "@TerrierVpn"
 REQUIRED_CHANNEL_URL = "https://t.me/TerrierVpn"
-SUPPORT_URL = "https://t.me/TerrierVpn"
+SUPPORT_URL = "https://t.me/Terriervpnhelp"
 
-# Владелец бота — у него невозможно снять админку или забрать баланс
 OWNER_ID = 1991878700
 INITIAL_ADMINS = {OWNER_ID}
 
@@ -51,10 +67,10 @@ TRIAL_GB = 10
 
 # Тарифы при покупке и продлении подписки (0 ГБ = безлимит)
 TARIFFS = {
-    "1m": {"title": "1 месяц (30 дн.)", "days": 30, "price": 149, "devices": 5, "gb": 0},
-    "3m": {"title": "3 месяца (90 дн.)", "days": 90, "price": 399, "devices": 5, "gb": 0},
-    "6m": {"title": "6 месяцев (180 дн.)", "days": 180, "price": 699, "devices": 5, "gb": 0},
-    "12m": {"title": "1 год (365 дн.)", "days": 365, "price": 1199, "devices": 10, "gb": 0},
+    "1m": {"title": "1 месяц", "days": 30, "price": 149, "devices": 5, "gb": 0},
+    "3m": {"title": "3 месяца", "days": 90, "price": 399, "devices": 5, "gb": 0},
+    "6m": {"title": "6 месяцев", "days": 180, "price": 699, "devices": 5, "gb": 0},
+    "12m": {"title": "1 год", "days": 365, "price": 1199, "devices": 10, "gb": 0},
 }
 
 # Пакеты докупки устройств и гигабайт
@@ -74,6 +90,42 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 
 router = Router()
 PROCESSING_USERS: set[int] = set()
+
+
+# ================= УНИВЕРСАЛЬНАЯ ОТПРАВКА ЭКРАНА С КАРТИНКОЙ С GITHUB =================
+async def send_screen(
+    target_msg: Message,
+    image_key: str,
+    text: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+):
+    """Отправляет экран с фото (сначала ищет локально, затем по прямой ссылке с GitHub, при отсутствии — текстом)."""
+    filename = MENU_IMAGES.get(image_key, "")
+    if filename:
+        if os.path.exists(filename):
+            try:
+                await target_msg.answer_photo(
+                    photo=FSInputFile(filename),
+                    caption=text,
+                    reply_markup=reply_markup,
+                )
+                return
+            except Exception as e:
+                logging.warning(f"Local photo send failed ({filename}): {e}")
+
+        if GITHUB_RAW_BASE.startswith("http"):
+            url = f"{GITHUB_RAW_BASE}/{filename}"
+            try:
+                await target_msg.answer_photo(
+                    photo=URLInputFile(url, filename=filename),
+                    caption=text,
+                    reply_markup=reply_markup,
+                )
+                return
+            except Exception as e:
+                logging.warning(f"GitHub photo send failed ({url}): {e}")
+
+    await target_msg.answer(text, reply_markup=reply_markup)
 
 
 # ================= БАЗА ДАННЫХ И НАСТРОЙКИ =================
@@ -177,7 +229,6 @@ def init_db():
             """
         )
 
-        # Восстановление подписок из старой колонки users.vpn_key, если они ещё не в subscriptions
         old_users = conn.execute(
             "SELECT user_id, vpn_key, vpn_uuid, panel_name, sub_end FROM users WHERE vpn_key IS NOT NULL AND vpn_key != ''"
         ).fetchall()
@@ -647,18 +698,11 @@ def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
     user = get_user(user_id)
     trial_enabled = get_setting("trial_enabled", "1") == "1"
     price_1m, disc = get_tariff_price(TARIFFS["1m"]["price"])
-    buy_label = f"🚀 Купить подписку (от {price_1m}₽)" + (f" [-{disc}%]" if disc > 0 else "")
+    buy_label = f"🚀 Купить подписку — от {price_1m}₽" + (f" [-{disc}%]" if disc > 0 else "")
 
     rows = []
     if trial_enabled and user and not user.get("trial_used"):
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=f"🎁 Пробная подписка ({TRIAL_GB} ГБ / {TRIAL_DAYS} дн.)",
-                    callback_data="get_trial",
-                )
-            ]
-        )
+        rows.append([InlineKeyboardButton(text="🎁 Пробная подписка", callback_data="trial_menu")])
     rows.extend(
         [
             [InlineKeyboardButton(text=buy_label, callback_data="buy_menu")],
@@ -667,9 +711,9 @@ def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="💰 Пополнить", callback_data="topup_menu"),
                 InlineKeyboardButton(text="🎟 Промокод", callback_data="promo_enter"),
             ],
-            [InlineKeyboardButton(text="👥 Пригласить", callback_data="ref_menu")],
+            [InlineKeyboardButton(text="👥 Пригласить друга", callback_data="ref_menu")],
             [
-                InlineKeyboardButton(text="📄 Документы", callback_data="docs_info"),
+                InlineKeyboardButton(text="🆘 Поддержка", url=SUPPORT_URL),
                 InlineKeyboardButton(text="ℹ️ О сервисе", callback_data="about_service"),
             ],
         ]
@@ -709,19 +753,7 @@ async def send_main_menu(message: Message, user_id: int, fallback_name: str = "�
         f"💰 Баланс: {balance} ₽</blockquote>\n"
         f"🔑 Активных подписок: <b>{active_count}</b>"
     )
-
-    if os.path.exists("main_menu.jpg"):
-        try:
-            await message.answer_photo(
-                photo=FSInputFile("main_menu.jpg"),
-                caption=text,
-                reply_markup=main_menu_kb(user_id),
-            )
-            return
-        except Exception:
-            pass
-
-    await message.answer(text, reply_markup=main_menu_kb(user_id))
+    await send_screen(message, "main_menu", text, reply_markup=main_menu_kb(user_id))
 
 
 @router.message(CommandStart())
@@ -774,7 +806,7 @@ async def cb_main_menu(call: CallbackQuery, state: FSMContext):
     await send_main_menu(call.message, call.from_user.id, call.from_user.full_name or "Пользователь")
 
 
-# ================= ПРОБНАЯ ПОДПИСКА (10 ГБ) =================
+# ================= ПРОБНАЯ ПОДПИСКА (С ОТДЕЛЬНЫМ ФОТО И ПОДТВЕРЖДЕНИЕМ) =================
 def post_purchase_kb(sub_url: str, sub_id: int) -> InlineKeyboardMarkup:
     rows = []
     if sub_url.startswith("http"):
@@ -782,6 +814,48 @@ def post_purchase_kb(sub_url: str, sub_id: int) -> InlineKeyboardMarkup:
     rows.append([InlineKeyboardButton(text="🔐 Открыть подписку", callback_data=f"sub_view:{sub_id}")])
     rows.append([InlineKeyboardButton(text="В меню", callback_data="main_menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data == "trial_menu")
+async def cb_trial_menu(call: CallbackQuery):
+    uid = call.from_user.id
+    if is_maintenance_blocked(uid):
+        await call.answer("🛠 Идут технические работы.", show_alert=True)
+        return
+    if get_setting("trial_enabled", "1") != "1":
+        await call.answer("⚠️ Выдача пробных подписок временно отключена.", show_alert=True)
+        return
+    if not await check_channel_subscription(call.bot, uid):
+        await call.answer("❌ Сначала подпишитесь на канал @TerrierVpn!", show_alert=True)
+        return
+
+    user = get_user(uid)
+    if user and user.get("trial_used"):
+        await call.answer("❌ Вы уже использовали пробную подписку!", show_alert=True)
+        return
+
+    try:
+        await call.message.delete()
+    except Exception:
+        pass
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Активировать пробную подписку", callback_data="get_trial")],
+            [InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")],
+        ]
+    )
+    await send_screen(
+        call.message,
+        "trial",
+        f"🎁 <b>Пробная подписка Terrier VPN</b>\n\n"
+        f"• Срок действия: <b>{TRIAL_DAYS} дня</b>\n"
+        f"• Трафик: <b>{TRIAL_GB} ГБ</b>\n"
+        f"• Лимит устройств: <b>{TRIAL_DEVICES}</b>\n"
+        f"• Стоимость: <b>Бесплатно (0₽)</b>\n\n"
+        f"Нажмите кнопку ниже для активации:",
+        reply_markup=kb,
+    )
 
 
 @router.callback_query(F.data == "get_trial")
@@ -807,7 +881,7 @@ async def cb_get_trial(call: CallbackQuery):
             await call.answer("❌ Вы уже использовали пробную подписку!", show_alert=True)
             return
 
-        await call.answer("⏳ Создаём пробную подписку (10 ГБ)...")
+        await call.answer("⏳ Создаём пробную подписку...")
         ok, res_or_err, vpn_uuid, panel_name = await h1_create_client(
             user_id=uid,
             days=TRIAL_DAYS,
@@ -836,7 +910,6 @@ async def cb_get_trial(call: CallbackQuery):
 
         await call.message.answer(
             f"<blockquote>✅ Подписка на {TRIAL_DAYS} дн. создана!\n"
-            f"📊 Лимит трафика: {TRIAL_GB} ГБ | Устройств: {TRIAL_DEVICES}\n"
             f"💰 Списано: 0₽</blockquote>",
             reply_markup=post_purchase_kb(res_or_err, sub["id"]),
         )
@@ -844,7 +917,7 @@ async def cb_get_trial(call: CallbackQuery):
         PROCESSING_USERS.discard(uid)
 
 
-# ================= ПОКУПКА ПОДПИСКИ (1, 3, 6, 12 МЕСЯЦЕВ) =================
+# ================= ПОКУПКА ПОДПИСКИ (БЕЗ СКОБОК + ЭКРАН ПОДТВЕРЖДЕНИЯ) =================
 @router.callback_query(F.data == "buy_menu")
 async def cb_buy_menu(call: CallbackQuery):
     uid = call.from_user.id
@@ -862,12 +935,11 @@ async def cb_buy_menu(call: CallbackQuery):
     rows = []
     for k, t in TARIFFS.items():
         price, _ = get_tariff_price(t["price"])
-        gb_lbl = "∞ ГБ" if t["gb"] == 0 else f"{t['gb']} ГБ"
         rows.append(
             [
                 InlineKeyboardButton(
-                    text=f"{t['title']} — {price}₽ ({t['devices']} устр. / {gb_lbl})",
-                    callback_data=f"tariff_{k}",
+                    text=f"{t['title']} — {price}₽",
+                    callback_data=f"buy_confirm:{k}",
                 )
             ]
         )
@@ -880,10 +952,66 @@ async def cb_buy_menu(call: CallbackQuery):
         pass
 
     disc_line = f"\n🔥 Действует глобальная скидка: <b>-{disc}%</b>!" if disc > 0 else ""
-    await call.message.answer(
+    await send_screen(
+        call.message,
+        "buy",
         f"💳 <b>Выберите тарифный план Terrier VPN:</b>\n"
         f"Ваш баланс: <b>{balance} ₽</b>{disc_line}",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+@router.callback_query(F.data.startswith("buy_confirm:"))
+async def cb_buy_confirm(call: CallbackQuery):
+    uid = call.from_user.id
+    key = call.data.split(":", 1)[1]
+    tariff = TARIFFS.get(key)
+    if not tariff:
+        return
+
+    user = get_user(uid) or {}
+    balance = user.get("balance", 0)
+    price, disc = get_tariff_price(tariff["price"])
+    gb_str = "Безлимит (∞)" if tariff["gb"] == 0 else f"{tariff['gb']} ГБ"
+
+    try:
+        await call.message.delete()
+    except Exception:
+        pass
+
+    if balance < price:
+        missing = round(price - balance, 2)
+        await call.message.answer(
+            f"⚠️ <b>Недостаточно средств для покупки</b>\n\n"
+            f"• Тариф: <b>{tariff['title']}</b>\n"
+            f"• Стоимость: <b>{price} ₽</b>\n"
+            f"• Ваш баланс: <b>{balance} ₽</b> (не хватает <b>{missing} ₽</b>)\n\n"
+            f"Пополните баланс, чтобы оформить подписку:",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text=f"💰 Пополнить баланс (+{missing}₽)", callback_data="topup_menu")],
+                    [InlineKeyboardButton(text="🎟 Ввести промокод", callback_data="promo_enter")],
+                    [InlineKeyboardButton(text="↩️ К выбору тарифа", callback_data="buy_menu")],
+                ]
+            ),
+        )
+        return
+
+    disc_info = f" (скидка -{disc}%)" if disc > 0 else ""
+    await call.message.answer(
+        f"🧾 <b>Подтверждение покупки</b>\n\n"
+        f"• Тариф: <b>{tariff['title']}</b> ({tariff['days']} дн.)\n"
+        f"• Устройств: <b>{tariff['devices']}</b>\n"
+        f"• Трафик: <b>{gb_str}</b>\n"
+        f"• К списанию: <b>{price} ₽</b>{disc_info}\n"
+        f"• Ваш баланс: <b>{balance} ₽</b>\n\n"
+        f"Подтверждаете покупку?",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text=f"✅ Подтвердить и оплатить {price}₽", callback_data=f"tariff_{key}")],
+                [InlineKeyboardButton(text="❌ Отмена", callback_data="buy_menu")],
+            ]
+        ),
     )
 
 
@@ -904,19 +1032,9 @@ async def cb_process_buy(call: CallbackQuery):
         user = get_user(uid)
         price, _ = get_tariff_price(tariff["price"])
         if not user or user["balance"] < price:
-            missing = round(price - (user["balance"] if user else 0), 2)
-            await call.message.edit_text(
-                f"⚠️ <b>Недостаточно средств для тарифа «{tariff['title']}» ({price}₽).</b>\n"
-                f"Ваш баланс: <b>{user['balance'] if user else 0} ₽</b> (не хватает <b>{missing} ₽</b>).\n\n"
-                f"Пополните баланс, чтобы оформить подписку:",
-                reply_markup=InlineKeyboardMarkup(
-                    inline_keyboard=[
-                        [InlineKeyboardButton(text=f"💰 Пополнить баланс (+{missing}₽)", callback_data="topup_menu")],
-                        [InlineKeyboardButton(text="🎟 Ввести промокод", callback_data="promo_enter")],
-                        [InlineKeyboardButton(text="↩️ К выбору тарифа", callback_data="buy_menu")],
-                    ]
-                ),
-            )
+            await call.answer("❌ Недостаточно средств на балансе!", show_alert=True)
+            call.data = f"buy_confirm:{key}"
+            await cb_buy_confirm(call)
             return
 
         await call.answer("⏳ Создаём подписку...")
@@ -974,7 +1092,9 @@ async def cb_my_subs(call: CallbackQuery):
         pass
 
     if not subs:
-        await call.message.answer(
+        await send_screen(
+            call.message,
+            "my_subs",
             "🔐 У вас пока нет подписок.\nОформите пробный период или выберите тариф в главном меню!",
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
@@ -1001,7 +1121,12 @@ async def cb_my_subs(call: CallbackQuery):
         )
     rows.append([InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")])
 
-    await call.message.answer("<b>Ваши подписки:</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await send_screen(
+        call.message,
+        "my_subs",
+        "<b>Ваши подписки:</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
 
 
 @router.callback_query(F.data.startswith("sub_view:"))
@@ -1052,13 +1177,21 @@ async def cb_sub_view(call: CallbackQuery):
         f"📶 Лимит гигабайт: {gb_text}</blockquote>"
     )
 
+    if call.message.photo:
+        try:
+            await call.message.delete()
+        except Exception:
+            pass
+        await call.message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        return
+
     try:
         await call.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
     except Exception:
         await call.message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
-# ================= ТЕКУЩИЕ УСТРОЙСТВА (УДАЛЕНИЕ КОНКРЕТНОГО ИЛИ ВСЕХ) =================
+# ================= ТЕКУЩИЕ УСТРОЙСТВА (МГНОВЕННОЕ ОБНОВЛЕНИЕ ПОСЛЕ УДАЛЕНИЯ) =================
 def _extract_devices_list(info: Optional[dict]) -> list[tuple[str, str]]:
     if not info:
         return []
@@ -1083,43 +1216,59 @@ def _extract_devices_list(info: Optional[dict]) -> list[tuple[str, str]]:
     return result
 
 
+async def _render_sub_devices_view(message: Message, sub: dict, removed_key: Optional[str] = None):
+    info = await h1_get_client_info(sub["panel_name"])
+    dev_limit = (info.get("device_limit") if info else None) or sub["device_limit"]
+    devices = _extract_devices_list(info)
+
+    # Мгновенно скрываем только что удалённое устройство из UI, если кэш панели ещё обновляется
+    if removed_key is not None:
+        devices = [(k, lbl) for (k, lbl) in devices if k != removed_key]
+
+    kb_rows = []
+    if devices:
+        dev_lines = [f"{i}. <code>{label}</code>" for i, (_, label) in enumerate(devices, 1)]
+        for idx, (_, label) in enumerate(devices):
+            short_label = (label[:24] + "…") if len(label) > 25 else label
+            kb_rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"🗑 Удалить: {short_label}",
+                        callback_data=f"del_one_dev:{sub['id']}:{idx}",
+                    )
+                ]
+            )
+        kb_rows.append([InlineKeyboardButton(text="🧹 Очистить все устройства", callback_data=f"sub_devs_clear:{sub['id']}")])
+    else:
+        dev_lines = ["• Активных устройств пока не зафиксировано"]
+
+    kb_rows.append([InlineKeyboardButton(text="🔄 Обновить список", callback_data=f"sub_devs:{sub['id']}")])
+    kb_rows.append([InlineKeyboardButton(text="↩️ Назад", callback_data=f"sub_view:{sub['id']}")])
+
+    new_text = (
+        f"📱 <b>Текущие устройства ({len(devices)}/{dev_limit})</b>\n"
+        f"Подписка: <b>{sub['title']}</b>\n\n"
+        f"<blockquote>" + "\n".join(dev_lines) + "</blockquote>"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+    try:
+        await message.edit_text(new_text, reply_markup=kb)
+    except Exception:
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        await message.answer(new_text, reply_markup=kb)
+
+
 @router.callback_query(F.data.startswith("sub_devs:"))
 async def cb_sub_devs(call: CallbackQuery):
     sub_id = int(call.data.split(":")[1])
     sub = get_subscription_by_id(sub_id)
     if not sub or sub["user_id"] != call.from_user.id:
         return
-
-    info = await h1_get_client_info(sub["panel_name"])
-    dev_limit = (info.get("device_limit") if info else None) or sub["device_limit"]
-    devices = _extract_devices_list(info)
-
-    kb_rows = []
-    if devices:
-        dev_lines = [f"{i}. <code>{label}</code>" for i, (_, label) in enumerate(devices, 1)]
-        for idx, (dev_key, label) in enumerate(devices):
-            short_label = (label[:24] + "…") if len(label) > 25 else label
-            kb_rows.append(
-                [
-                    InlineKeyboardButton(
-                        text=f"🗑 Удалить: {short_label}",
-                        callback_data=f"del_one_dev:{sub_id}:{idx}",
-                    )
-                ]
-            )
-        kb_rows.append([InlineKeyboardButton(text="🧹 Очистить все устройства", callback_data=f"sub_devs_clear:{sub_id}")])
-    else:
-        dev_lines = ["• Активных устройств пока не зафиксировано"]
-
-    kb_rows.append([InlineKeyboardButton(text="🔄 Обновить список", callback_data=f"sub_devs:{sub_id}")])
-    kb_rows.append([InlineKeyboardButton(text="↩️ Назад", callback_data=f"sub_view:{sub_id}")])
-
-    await call.message.edit_text(
-        f"📱 <b>Текущие устройства ({len(devices)}/{dev_limit})</b>\n"
-        f"Подписка: <b>{sub['title']}</b>\n\n"
-        f"<blockquote>" + "\n".join(dev_lines) + "</blockquote>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows),
-    )
+    await _render_sub_devices_view(call.message, sub)
 
 
 @router.callback_query(F.data.startswith("del_one_dev:"))
@@ -1134,16 +1283,15 @@ async def cb_del_one_dev(call: CallbackQuery):
     info = await h1_get_client_info(sub["panel_name"])
     devices = _extract_devices_list(info)
     if idx < 0 or idx >= len(devices):
-        await call.answer("⚠️ Список устройств обновился, попробуйте снова.", show_alert=True)
-        await cb_sub_devs(call)
+        await call.answer("⚠️ Список устройств обновился.", show_alert=False)
+        await _render_sub_devices_view(call.message, sub)
         return
 
     dev_key, _ = devices[idx]
-    await call.answer("⏳ Удаляем устройство...")
     ok, msg = await h1_remove_single_device(sub["panel_name"], dev_key)
-    await call.answer(("✅ " if ok else "⚠️ ") + msg, show_alert=True)
-    call.data = f"sub_devs:{sub_id}"
-    await cb_sub_devs(call)
+    await call.answer(("✅ " if ok else "⚠️ ") + msg, show_alert=not ok)
+    await asyncio.sleep(0.5)
+    await _render_sub_devices_view(call.message, sub, removed_key=dev_key if ok else None)
 
 
 @router.callback_query(F.data.startswith("sub_devs_clear:"))
@@ -1153,11 +1301,28 @@ async def cb_sub_devs_clear(call: CallbackQuery):
     if not sub or sub["user_id"] != call.from_user.id:
         return
 
-    await call.answer("⏳ Очищаем все устройства...")
     ok, msg = await h1_reset_devices(sub["panel_name"])
-    await call.answer(("✅ " if ok else "⚠️ ") + msg, show_alert=True)
-    call.data = f"sub_devs:{sub_id}"
-    await cb_sub_devs(call)
+    await call.answer(("✅ " if ok else "⚠️ ") + msg, show_alert=not ok)
+    await asyncio.sleep(0.5)
+    if ok:
+        # Мгновенно перерисовываем пустой список без ожидания
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🔄 Обновить список", callback_data=f"sub_devs:{sub_id}")],
+                [InlineKeyboardButton(text="↩️ Назад", callback_data=f"sub_view:{sub_id}")],
+            ]
+        )
+        try:
+            await call.message.edit_text(
+                f"📱 <b>Текущие устройства (0/{sub['device_limit']})</b>\n"
+                f"Подписка: <b>{sub['title']}</b>\n\n"
+                f"<blockquote>• Активных устройств пока не зафиксировано</blockquote>",
+                reply_markup=kb,
+            )
+            return
+        except Exception:
+            pass
+    await _render_sub_devices_view(call.message, sub)
 
 
 # ================= ДОКУПКА УСТРОЙСТВ, ГБ И ПРОДЛЕНИЕ =================
@@ -1323,7 +1488,7 @@ async def cb_do_renew(call: CallbackQuery):
     await cb_sub_view(call)
 
 
-# ================= ПОПОЛНЕНИЕ, ПРОМОКОДЫ, РЕФЕРАЛЫ, ДОКУМЕНТЫ =================
+# ================= ПОПОЛНЕНИЕ, ПРОМОКОДЫ, РЕФЕРАЛЫ, О СЕРВИСЕ (С ФОТО) =================
 @router.callback_query(F.data == "topup_menu")
 async def cb_topup_menu(call: CallbackQuery, state: FSMContext):
     try:
@@ -1331,7 +1496,9 @@ async def cb_topup_menu(call: CallbackQuery, state: FSMContext):
     except Exception:
         pass
     await state.set_state(UserStates.waiting_topup_amount)
-    await call.message.answer(
+    await send_screen(
+        call.message,
+        "topup",
         "💰 <b>Пополнение баланса</b>\n\nВведите сумму пополнения в рублях (например: <code>150</code>):",
         reply_markup=back_kb("main_menu"),
     )
@@ -1351,7 +1518,7 @@ async def msg_topup_amount(message: Message, state: FSMContext):
     await message.answer(
         f"🧾 <b>Заявка на пополнение: {amount}₽</b>\n\n"
         f"Ваш ID: <code>{message.from_user.id}</code>\n"
-        f"Перешлите это сообщение администратору для зачисления баланса:",
+        f"Перешлите это сообщение в поддержку для зачисления баланса:",
         reply_markup=InlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton(text="💳 Оплатить через поддержку", url=SUPPORT_URL)],
@@ -1368,7 +1535,9 @@ async def cb_promo_enter(call: CallbackQuery, state: FSMContext):
     except Exception:
         pass
     await state.set_state(UserStates.waiting_promo)
-    await call.message.answer(
+    await send_screen(
+        call.message,
+        "promo",
         "🎟 <b>Активация промокода</b>\n\nВведите промокод ответным сообщением:",
         reply_markup=back_kb("main_menu"),
     )
@@ -1422,24 +1591,13 @@ async def cb_ref_menu(call: CallbackQuery):
     except Exception:
         pass
 
-    await call.message.answer(
+    await send_screen(
+        call.message,
+        "ref",
         f"👥 <b>Партнёрская программа Terrier VPN</b>\n\n"
         f"Получайте <b>15%</b> на баланс с каждой покупки приглашённых друзей!\n\n"
         f"👤 Приглашено: <b>{cnt}</b>\n"
         f"🔗 Ваша ссылка:\n<code>{ref_link}</code>",
-        reply_markup=back_kb("main_menu"),
-    )
-
-
-@router.callback_query(F.data == "docs_info")
-async def cb_docs_info(call: CallbackQuery):
-    try:
-        await call.message.delete()
-    except Exception:
-        pass
-    await call.message.answer(
-        "📄 <b>Документы и правила сервиса</b>\n\n"
-        "Используя сервис Terrier VPN, вы соглашаетесь соблюдать законодательство и не использовать сеть для спама, DDoS-атак и противоправных действий.",
         reply_markup=back_kb("main_menu"),
     )
 
@@ -1454,7 +1612,8 @@ async def cb_about_service(call: CallbackQuery):
         "ℹ️ <b>О сервисе Terrier VPN</b>\n\n"
         "• Современный протокол VLESS Reality\n"
         "• Подключение в 1 клик через Happ, INCY, v2rayN / v2rayNG\n"
-        "• Поддержка и новости: @TerrierVpn",
+        "• Официальный канал: @TerrierVpn\n"
+        "• Техническая поддержка: @Terriervpnhelp",
         reply_markup=InlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton(text="🆘 Написать в поддержку", url=SUPPORT_URL)],
@@ -1549,7 +1708,6 @@ async def cb_adm_stats(call: CallbackQuery):
     )
 
 
-# --- Переключатели техработ и триала ---
 @router.callback_query(F.data == "adm_toggle_maint")
 async def cb_adm_toggle_maint(call: CallbackQuery):
     if not is_admin(call.from_user.id):
@@ -1572,7 +1730,6 @@ async def cb_adm_toggle_trial(call: CallbackQuery):
     await call.message.edit_reply_markup(reply_markup=admin_kb())
 
 
-# --- Глобальная скидка ---
 @router.callback_query(F.data == "adm_discount")
 async def cb_adm_discount(call: CallbackQuery, state: FSMContext):
     if not is_admin(call.from_user.id):
@@ -1622,7 +1779,6 @@ async def msg_adm_global_discount(message: Message, state: FSMContext):
     )
 
 
-# --- Массовый бонус всем пользователям ---
 @router.callback_query(F.data == "adm_mass_bonus")
 async def cb_adm_mass_bonus(call: CallbackQuery, state: FSMContext):
     if not is_admin(call.from_user.id):
@@ -1669,7 +1825,6 @@ async def msg_adm_mass_bonus(message: Message, state: FSMContext):
     )
 
 
-# --- Массовое продление всех активных подписок ---
 @router.callback_query(F.data == "adm_mass_extend")
 async def cb_adm_mass_extend(call: CallbackQuery, state: FSMContext):
     if not is_admin(call.from_user.id):
@@ -1715,7 +1870,6 @@ async def msg_adm_mass_extend_days(message: Message, state: FSMContext):
     )
 
 
-# --- Просмотр участников по страницам + управление (баланс, подписка, снятие подписки, админка) ---
 @router.callback_query(F.data.startswith("adm_users:"))
 async def cb_adm_users(call: CallbackQuery):
     if not is_admin(call.from_user.id):
@@ -1829,7 +1983,6 @@ async def _render_admin_user_card(target_msg_or_call, uid: int, back_page: int =
             [InlineKeyboardButton(text="🗑 Снять подписку у юзера", callback_data=f"adm_u_rem_sub_list:{uid}:{back_page}")]
         )
 
-    # Кнопка выдачи/снятия админки (у владельца забрать нельзя)
     if is_owner(uid):
         kb_rows.append([InlineKeyboardButton(text="👑 Владелец (права защищены)", callback_data="adm_owner_protected")])
     elif is_admin(uid):
@@ -1895,7 +2048,6 @@ async def cb_adm_u_toggle_adm(call: CallbackQuery):
     await _render_admin_user_card(call, uid, back_page=page, is_edit=True)
 
 
-# --- Снятие подписки у пользователя ---
 @router.callback_query(F.data.startswith("adm_u_rem_sub_list:"))
 async def cb_adm_u_rem_sub_list(call: CallbackQuery):
     if not is_admin(call.from_user.id):
@@ -1961,7 +2113,6 @@ async def cb_adm_u_rem_sub_exec(call: CallbackQuery):
     await _render_admin_user_card(call, uid, back_page=page, is_edit=True)
 
 
-# --- Управление балансом и выдачей подписки в карточке юзера ---
 @router.callback_query(F.data.startswith("adm_u_bal_zero:"))
 async def cb_adm_u_bal_zero(call: CallbackQuery):
     if not is_admin(call.from_user.id):
@@ -2145,7 +2296,6 @@ async def msg_adm_user_sub_days(message: Message, state: FSMContext):
     await _render_admin_user_card(message, uid, back_page=0, is_edit=False)
 
 
-# --- Поиск юзера по ID ---
 @router.callback_query(F.data == "adm_find_user")
 async def cb_adm_find_user(call: CallbackQuery, state: FSMContext):
     if not is_admin(call.from_user.id):
@@ -2169,7 +2319,6 @@ async def msg_adm_find_user(message: Message, state: FSMContext):
     await _render_admin_user_card(message, uid, back_page=0, is_edit=False)
 
 
-# --- Быстрая выдача/списание баланса по ID ---
 @router.callback_query(F.data == "adm_add_bal")
 async def cb_adm_add_bal(call: CallbackQuery, state: FSMContext):
     if not is_admin(call.from_user.id):
@@ -2220,7 +2369,6 @@ async def msg_adm_add_bal(message: Message, state: FSMContext):
             pass
 
 
-# --- Управление промокодами ---
 @router.callback_query(F.data == "adm_promos")
 async def cb_adm_promos(call: CallbackQuery):
     if not is_admin(call.from_user.id):
@@ -2321,7 +2469,6 @@ async def msg_adm_new_promo(message: Message, state: FSMContext):
     )
 
 
-# --- Рассылка, админы и экспорт базы ---
 @router.callback_query(F.data == "adm_broadcast")
 async def cb_adm_broadcast(call: CallbackQuery, state: FSMContext):
     if not is_admin(call.from_user.id):
