@@ -40,18 +40,22 @@ REQUIRED_CHANNEL = "@TerrierVpn"
 REQUIRED_CHANNEL_URL = "https://t.me/TerrierVpn"
 SUPPORT_URL = "https://t.me/TerrierVpn"
 
-INITIAL_ADMINS = {1991878700}
+# Владелец бота — у него невозможно снять админку или забрать баланс
+OWNER_ID = 1991878700
+INITIAL_ADMINS = {OWNER_ID}
 
 # Пробная подписка (лимит 10 ГБ)
 TRIAL_DAYS = 3
 TRIAL_DEVICES = 3
 TRIAL_GB = 10
 
-# Базовый тариф на 1 месяц
-BASE_MONTH_DAYS = 30
-BASE_MONTH_PRICE = 149
-BASE_MONTH_DEVICES = 5
-BASE_MONTH_GB = 0  # 0 = безлимит
+# Тарифы при покупке и продлении подписки (0 ГБ = безлимит)
+TARIFFS = {
+    "1m": {"title": "1 месяц (30 дн.)", "days": 30, "price": 149, "devices": 5, "gb": 0},
+    "3m": {"title": "3 месяца (90 дн.)", "days": 90, "price": 399, "devices": 5, "gb": 0},
+    "6m": {"title": "6 месяцев (180 дн.)", "days": 180, "price": 699, "devices": 5, "gb": 0},
+    "12m": {"title": "1 год (365 дн.)", "days": 365, "price": 1199, "devices": 10, "gb": 0},
+}
 
 # Пакеты докупки устройств и гигабайт
 ADD_DEVICES_PACKS = {
@@ -173,7 +177,34 @@ def init_db():
             """
         )
 
-        # Значения настроек по умолчанию
+        # Восстановление подписок из старой колонки users.vpn_key, если они ещё не в subscriptions
+        old_users = conn.execute(
+            "SELECT user_id, vpn_key, vpn_uuid, panel_name, sub_end FROM users WHERE vpn_key IS NOT NULL AND vpn_key != ''"
+        ).fetchall()
+        for u in old_users:
+            exists = conn.execute(
+                "SELECT 1 FROM subscriptions WHERE user_id = ? AND sub_url = ?",
+                (u["user_id"], u["vpn_key"]),
+            ).fetchone()
+            if not exists and u["sub_end"]:
+                conn.execute(
+                    """
+                    INSERT INTO subscriptions (user_id, title, panel_name, vpn_uuid, sub_url, device_limit, traffic_limit_gb, sub_end, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        u["user_id"],
+                        "⚡ VPN - №1",
+                        u["panel_name"] or f"tg_{u['user_id']}",
+                        u["vpn_uuid"] or str(uuid.uuid4()),
+                        u["vpn_key"],
+                        5,
+                        0,
+                        u["sub_end"],
+                        datetime.utcnow().isoformat(),
+                    ),
+                )
+
         defaults = {
             "global_discount": "0",
             "maintenance_mode": "0",
@@ -202,15 +233,14 @@ def set_setting(key: str, value: str):
         conn.commit()
 
 
-def get_month_price() -> tuple[int, int]:
-    """Возвращает (итоговая_цена_с_учётом_скидки, процент_скидки)."""
+def get_tariff_price(base_price: int) -> tuple[int, int]:
     try:
         disc = max(0, min(99, int(get_setting("global_discount", "0"))))
     except ValueError:
         disc = 0
     if disc == 0:
-        return BASE_MONTH_PRICE, 0
-    final_price = max(1, round(BASE_MONTH_PRICE * (100 - disc) / 100))
+        return base_price, 0
+    final_price = max(1, round(base_price * (100 - disc) / 100))
     return final_price, disc
 
 
@@ -240,12 +270,34 @@ def get_user(user_id: int) -> Optional[dict]:
         return dict(row) if row else None
 
 
+def is_owner(user_id: int) -> bool:
+    return user_id == OWNER_ID
+
+
 def is_admin(user_id: int) -> bool:
-    if user_id in INITIAL_ADMINS:
+    if is_owner(user_id) or user_id in INITIAL_ADMINS:
         return True
     with db_conn() as conn:
         row = conn.execute("SELECT user_id FROM admins WHERE user_id = ?", (user_id,)).fetchone()
         return row is not None
+
+
+def grant_admin(user_id: int, added_by: int):
+    with db_conn() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO admins (user_id, added_by, added_at) VALUES (?, ?, ?)",
+            (user_id, added_by, datetime.utcnow().isoformat()),
+        )
+        conn.commit()
+
+
+def revoke_admin(user_id: int) -> bool:
+    if is_owner(user_id) or user_id in INITIAL_ADMINS:
+        return False
+    with db_conn() as conn:
+        conn.execute("DELETE FROM admins WHERE user_id = ?", (user_id,))
+        conn.commit()
+    return True
 
 
 def update_balance(user_id: int, delta: float):
@@ -313,6 +365,26 @@ def save_new_subscription(
     return get_subscription_by_id(sub_id)
 
 
+def delete_subscription_record(sub_id: int, user_id: int):
+    with db_conn() as conn:
+        conn.execute("DELETE FROM subscriptions WHERE id = ? AND user_id = ?", (sub_id, user_id))
+        rem = conn.execute(
+            "SELECT sub_url, sub_end FROM subscriptions WHERE user_id = ? ORDER BY id DESC LIMIT 1",
+            (user_id,),
+        ).fetchone()
+        if rem:
+            conn.execute(
+                "UPDATE users SET vpn_key = ?, sub_end = ? WHERE user_id = ?",
+                (rem["sub_url"], rem["sub_end"], user_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE users SET vpn_key = NULL, sub_end = NULL WHERE user_id = ?",
+                (user_id,),
+            )
+        conn.commit()
+
+
 # ================= РАБОТА С API ПАНЕЛИ H1 =================
 def _fmt_gb(val_bytes_or_gb) -> float:
     try:
@@ -332,7 +404,7 @@ async def h1_create_client(
 ) -> tuple[bool, str, str, str]:
     existing = get_user_subscriptions(user_id)
     idx = len(existing) + 1
-    panel_name = f"tg_{user_id}_{idx}" if idx > 1 else f"tg_{user_id}"
+    panel_name = f"tg_{user_id}_{idx}_{uuid.uuid4().hex[:4]}" if idx > 1 else f"tg_{user_id}"
     client_uuid = str(uuid.uuid4())
 
     headers = {
@@ -429,6 +501,29 @@ async def h1_patch_client(
         return False
 
 
+async def h1_delete_or_disable_client(panel_name: str) -> bool:
+    headers = {
+        "Authorization": f"Bearer {PANEL_API_KEY}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.delete(f"{PANEL_URL}/clients/{panel_name}", headers=headers, timeout=15) as resp:
+                if resp.status in (200, 204, 404):
+                    return True
+            async with session.patch(
+                f"{PANEL_URL}/clients/{panel_name}",
+                json={"enable": False, "expire": 1},
+                headers=headers,
+                timeout=15,
+            ) as p_resp:
+                return p_resp.status in (200, 201, 204)
+    except Exception as e:
+        logging.warning(f"H1 delete/disable error ({panel_name}): {e}")
+        return False
+
+
 async def h1_get_client_info(panel_name: str) -> Optional[dict]:
     headers = {"Authorization": f"Bearer {PANEL_API_KEY}", "Accept": "application/json"}
     try:
@@ -443,7 +538,6 @@ async def h1_get_client_info(panel_name: str) -> Optional[dict]:
 
 
 async def h1_remove_single_device(panel_name: str, device_key: str) -> tuple[bool, str]:
-    """Удаляет конкретное устройство/IP из списка клиента в панели H1."""
     headers = {
         "Authorization": f"Bearer {PANEL_API_KEY}",
         "Content-Type": "application/json",
@@ -552,8 +646,8 @@ class AdminStates(StatesGroup):
 def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
     user = get_user(user_id)
     trial_enabled = get_setting("trial_enabled", "1") == "1"
-    price, disc = get_month_price()
-    buy_label = f"🚀 Купить подписку — {price}₽" + (f" (-{disc}%)" if disc > 0 else "")
+    price_1m, disc = get_tariff_price(TARIFFS["1m"]["price"])
+    buy_label = f"🚀 Купить подписку (от {price_1m}₽)" + (f" [-{disc}%]" if disc > 0 else "")
 
     rows = []
     if trial_enabled and user and not user.get("trial_used"):
@@ -583,6 +677,13 @@ def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
     if is_admin(user_id):
         rows.append([InlineKeyboardButton(text="⚙️ Админ-панель", callback_data="admin_menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _is_sub_active(sub_end_iso: str, now: Optional[datetime] = None) -> bool:
+    try:
+        return datetime.fromisoformat(sub_end_iso) > (now or datetime.utcnow())
+    except ValueError:
+        return False
 
 
 async def send_main_menu(message: Message, user_id: int, fallback_name: str = "Пользователь"):
@@ -621,13 +722,6 @@ async def send_main_menu(message: Message, user_id: int, fallback_name: str = "�
             pass
 
     await message.answer(text, reply_markup=main_menu_kb(user_id))
-
-
-def _is_sub_active(sub_end_iso: str, now: Optional[datetime] = None) -> bool:
-    try:
-        return datetime.fromisoformat(sub_end_iso) > (now or datetime.utcnow())
-    except ValueError:
-        return False
 
 
 @router.message(CommandStart())
@@ -750,7 +844,7 @@ async def cb_get_trial(call: CallbackQuery):
         PROCESSING_USERS.discard(uid)
 
 
-# ================= ПОКУПКА ТОЛЬКО НА 1 МЕСЯЦ =================
+# ================= ПОКУПКА ПОДПИСКИ (1, 3, 6, 12 МЕСЯЦЕВ) =================
 @router.callback_query(F.data == "buy_menu")
 async def cb_buy_menu(call: CallbackQuery):
     uid = call.from_user.id
@@ -763,74 +857,74 @@ async def cb_buy_menu(call: CallbackQuery):
 
     user = get_user(uid) or {}
     balance = user.get("balance", 0)
-    price, disc = get_month_price()
+    _, disc = get_tariff_price(100)
+
+    rows = []
+    for k, t in TARIFFS.items():
+        price, _ = get_tariff_price(t["price"])
+        gb_lbl = "∞ ГБ" if t["gb"] == 0 else f"{t['gb']} ГБ"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{t['title']} — {price}₽ ({t['devices']} устр. / {gb_lbl})",
+                    callback_data=f"tariff_{k}",
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="💰 Пополнить баланс", callback_data="topup_menu")])
+    rows.append([InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")])
 
     try:
         await call.message.delete()
     except Exception:
         pass
 
-    disc_line = f"🔥 Действует глобальная скидка <b>-{disc}%</b> (вместо {BASE_MONTH_PRICE}₽)!\n" if disc > 0 else ""
-
-    if balance < price:
-        missing = round(price - balance, 2)
-        await call.message.answer(
-            f"💳 <b>Подписка Terrier VPN на 1 месяц ({BASE_MONTH_DAYS} дн.)</b>\n\n"
-            f"{disc_line}"
-            f"• Лимит устройств: <b>{BASE_MONTH_DEVICES}</b>\n"
-            f"• Трафик: <b>Безлимит (∞)</b>\n"
-            f"• Стоимость: <b>{price} ₽</b>\n\n"
-            f"⚠️ На вашем балансе: <b>{balance} ₽</b> (не хватает <b>{missing} ₽</b>).\n"
-            f"Пополните баланс, чтобы оформить подписку:",
-            reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [InlineKeyboardButton(text=f"💰 Пополнить баланс (+{missing}₽)", callback_data="topup_menu")],
-                    [InlineKeyboardButton(text="🎟 Ввести промокод", callback_data="promo_enter")],
-                    [InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")],
-                ]
-            ),
-        )
-        return
-
+    disc_line = f"\n🔥 Действует глобальная скидка: <b>-{disc}%</b>!" if disc > 0 else ""
     await call.message.answer(
-        f"💳 <b>Оформление подписки на 1 месяц ({BASE_MONTH_DAYS} дн.)</b>\n\n"
-        f"{disc_line}"
-        f"• Лимит устройств: <b>{BASE_MONTH_DEVICES}</b>\n"
-        f"• Трафик: <b>Безлимит (∞)</b>\n"
-        f"• Стоимость: <b>{price} ₽</b>\n"
-        f"• Ваш баланс: <b>{balance} ₽</b>\n\n"
-        f"Нажмите кнопку ниже для мгновенной оплаты и получения ключа:",
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text=f"✅ Оплатить {price}₽ и подключиться", callback_data="buy_month_confirm")],
-                [InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")],
-            ]
-        ),
+        f"💳 <b>Выберите тарифный план Terrier VPN:</b>\n"
+        f"Ваш баланс: <b>{balance} ₽</b>{disc_line}",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
     )
 
 
-@router.callback_query(F.data == "buy_month_confirm")
-async def cb_buy_month_confirm(call: CallbackQuery):
+@router.callback_query(F.data.startswith("tariff_"))
+async def cb_process_buy(call: CallbackQuery):
     uid = call.from_user.id
     if uid in PROCESSING_USERS:
         await call.answer("⏳ Оплата уже обрабатывается...", show_alert=False)
         return
 
+    key = call.data.split("_", 1)[1]
+    tariff = TARIFFS.get(key)
+    if not tariff:
+        return
+
     PROCESSING_USERS.add(uid)
     try:
         user = get_user(uid)
-        price, _ = get_month_price()
+        price, _ = get_tariff_price(tariff["price"])
         if not user or user["balance"] < price:
-            await call.answer("❌ Недостаточно средств на балансе!", show_alert=True)
-            await cb_buy_menu(call)
+            missing = round(price - (user["balance"] if user else 0), 2)
+            await call.message.edit_text(
+                f"⚠️ <b>Недостаточно средств для тарифа «{tariff['title']}» ({price}₽).</b>\n"
+                f"Ваш баланс: <b>{user['balance'] if user else 0} ₽</b> (не хватает <b>{missing} ₽</b>).\n\n"
+                f"Пополните баланс, чтобы оформить подписку:",
+                reply_markup=InlineKeyboardMarkup(
+                    inline_keyboard=[
+                        [InlineKeyboardButton(text=f"💰 Пополнить баланс (+{missing}₽)", callback_data="topup_menu")],
+                        [InlineKeyboardButton(text="🎟 Ввести промокод", callback_data="promo_enter")],
+                        [InlineKeyboardButton(text="↩️ К выбору тарифа", callback_data="buy_menu")],
+                    ]
+                ),
+            )
             return
 
         await call.answer("⏳ Создаём подписку...")
         ok, res_or_err, vpn_uuid, panel_name = await h1_create_client(
             user_id=uid,
-            days=BASE_MONTH_DAYS,
-            device_limit=BASE_MONTH_DEVICES,
-            traffic_limit_gb=BASE_MONTH_GB,
+            days=tariff["days"],
+            device_limit=tariff["devices"],
+            traffic_limit_gb=tariff["gb"],
         )
         if not ok:
             await call.message.edit_text(
@@ -845,9 +939,9 @@ async def cb_buy_month_confirm(call: CallbackQuery):
             panel_name=panel_name,
             vpn_uuid=vpn_uuid,
             sub_url=res_or_err,
-            days=BASE_MONTH_DAYS,
-            device_limit=BASE_MONTH_DEVICES,
-            traffic_limit_gb=BASE_MONTH_GB,
+            days=tariff["days"],
+            device_limit=tariff["devices"],
+            traffic_limit_gb=tariff["gb"],
         )
 
         if user.get("referrer_id"):
@@ -862,7 +956,7 @@ async def cb_buy_month_confirm(call: CallbackQuery):
                 pass
 
         await call.message.edit_text(
-            f"<blockquote>✅ Подписка на {BASE_MONTH_DAYS} дн. создана!\n"
+            f"<blockquote>✅ Подписка на {tariff['days']} дн. создана!\n"
             f"💰 Списано: {price}₽</blockquote>",
             reply_markup=post_purchase_kb(res_or_err, sub["id"]),
         )
@@ -881,7 +975,7 @@ async def cb_my_subs(call: CallbackQuery):
 
     if not subs:
         await call.message.answer(
-            "🔐 У вас пока нет подписок.\nОформите пробный период или купите подписку на 1 месяц в главном меню!",
+            "🔐 У вас пока нет подписок.\nОформите пробный период или выберите тариф в главном меню!",
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
                     [InlineKeyboardButton(text="🚀 Купить подписку", callback_data="buy_menu")],
@@ -946,10 +1040,9 @@ async def cb_sub_view(call: CallbackQuery):
         rows.append([InlineKeyboardButton(text="🔗 Подключиться", url=sub["sub_url"])])
     rows.append([InlineKeyboardButton(text="📱 Текущие устройства", callback_data=f"sub_devs:{sub_id}")])
     rows.append([InlineKeyboardButton(text="➕ Докупить устройства", callback_data=f"sub_add_dev:{sub_id}")])
-    # Если подписка безлимитная — кнопку докупки гигабайт убираем
     if not is_unlimited:
         rows.append([InlineKeyboardButton(text="📶 Докупить гигабайты", callback_data=f"sub_add_gb:{sub_id}")])
-    rows.append([InlineKeyboardButton(text="🔄 Продлить подписку (1 мес.)", callback_data=f"sub_renew:{sub_id}")])
+    rows.append([InlineKeyboardButton(text="🔄 Продлить подписку", callback_data=f"sub_renew:{sub_id}")])
     rows.append([InlineKeyboardButton(text="↩️ Назад", callback_data="my_subs")])
 
     text = (
@@ -967,7 +1060,6 @@ async def cb_sub_view(call: CallbackQuery):
 
 # ================= ТЕКУЩИЕ УСТРОЙСТВА (УДАЛЕНИЕ КОНКРЕТНОГО ИЛИ ВСЕХ) =================
 def _extract_devices_list(info: Optional[dict]) -> list[tuple[str, str]]:
-    """Возвращает список (идентификатор_для_удаления, красивое_название)."""
     if not info:
         return []
     raw_devices = info.get("devices") or info.get("online_devices") or info.get("ips") or []
@@ -1068,7 +1160,7 @@ async def cb_sub_devs_clear(call: CallbackQuery):
     await cb_sub_devs(call)
 
 
-# ================= ДОКУПКА УСТРОЙСТВ, ГБ И ПРОДЛЕНИЕ НА 1 МЕСЯЦ =================
+# ================= ДОКУПКА УСТРОЙСТВ, ГБ И ПРОДЛЕНИЕ =================
 @router.callback_query(F.data.startswith("sub_add_dev:"))
 async def cb_sub_add_dev(call: CallbackQuery):
     sub_id = int(call.data.split(":")[1])
@@ -1166,16 +1258,32 @@ async def cb_buy_gb(call: CallbackQuery):
 @router.callback_query(F.data.startswith("sub_renew:"))
 async def cb_sub_renew(call: CallbackQuery):
     sub_id = int(call.data.split(":")[1])
+    rows = []
+    for k, t in TARIFFS.items():
+        price, _ = get_tariff_price(t["price"])
+        rows.append([InlineKeyboardButton(text=f"{t['title']} — {price}₽", callback_data=f"do_renew:{sub_id}:{k}")])
+    rows.append([InlineKeyboardButton(text="↩️ Назад", callback_data=f"sub_view:{sub_id}")])
+    await call.message.edit_text(
+        "🔄 <b>Продление подписки</b>\nВыберите срок продления:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+@router.callback_query(F.data.startswith("do_renew:"))
+async def cb_do_renew(call: CallbackQuery):
+    _, sub_id_str, t_key = call.data.split(":")
+    sub_id = int(sub_id_str)
+    tariff = TARIFFS.get(t_key)
     sub = get_subscription_by_id(sub_id)
     user = get_user(call.from_user.id)
-    if not sub or not user:
+    if not tariff or not sub or not user:
         return
 
-    price, disc = get_month_price()
+    price, _ = get_tariff_price(tariff["price"])
     if user["balance"] < price:
         missing = round(price - user["balance"], 2)
         await call.message.edit_text(
-            f"⚠️ <b>Недостаточно средств для продления на 1 месяц ({price}₽).</b>\n"
+            f"⚠️ <b>Недостаточно средств для продления ({price}₽).</b>\n"
             f"Ваш баланс: <b>{user['balance']} ₽</b> (не хватает <b>{missing} ₽</b>).",
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
@@ -1192,14 +1300,14 @@ async def cb_sub_renew(call: CallbackQuery):
         base = old_end if old_end > now else now
     except ValueError:
         base = now
-    new_end_iso = (base + timedelta(days=BASE_MONTH_DAYS)).isoformat()
+    new_end_iso = (base + timedelta(days=tariff["days"])).isoformat()
 
     ok = await h1_patch_client(
         sub["panel_name"],
         new_end_iso,
         sub["device_limit"],
         sub["traffic_limit_gb"],
-        add_days=BASE_MONTH_DAYS,
+        add_days=tariff["days"],
     )
     if not ok:
         await call.answer("❌ Ошибка продления в панели H1.", show_alert=True)
@@ -1210,7 +1318,7 @@ async def cb_sub_renew(call: CallbackQuery):
         conn.execute("UPDATE subscriptions SET sub_end = ? WHERE id = ?", (new_end_iso, sub_id))
         conn.commit()
 
-    await call.answer(f"✅ Подписка продлена на 1 месяц ({BASE_MONTH_DAYS} дн.)!", show_alert=True)
+    await call.answer(f"✅ Подписка продлена на {tariff['days']} дн.!", show_alert=True)
     call.data = f"sub_view:{sub_id}"
     await cb_sub_view(call)
 
@@ -1358,7 +1466,7 @@ async def cb_about_service(call: CallbackQuery):
 
 # ================= ПРОДВИНУТАЯ АДМИН-ПАНЕЛЬ =================
 def admin_kb() -> InlineKeyboardMarkup:
-    _, disc = get_month_price()
+    _, disc = get_tariff_price(TARIFFS["1m"]["price"])
     maint = get_setting("maintenance_mode", "0") == "1"
     trial_on = get_setting("trial_enabled", "1") == "1"
 
@@ -1420,7 +1528,7 @@ async def cb_adm_stats(call: CallbackQuery):
     if not is_admin(call.from_user.id):
         return
     now_iso = datetime.utcnow().isoformat()
-    price, disc = get_month_price()
+    price_1m, disc = get_tariff_price(TARIFFS["1m"]["price"])
     with db_conn() as conn:
         total_users = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
         active_subs = conn.execute("SELECT COUNT(*) FROM subscriptions WHERE sub_end > ?", (now_iso,)).fetchone()[0]
@@ -1435,7 +1543,7 @@ async def cb_adm_stats(call: CallbackQuery):
         f"✅ Активных подписок: <b>{active_subs}</b> (всего: {total_subs})\n"
         f"🎁 Выдано триалов: <b>{trials}</b>\n"
         f"🎟 Активных промокодов: <b>{active_promos}</b>\n"
-        f"🏷 Текущая цена за 1 мес.: <b>{price} ₽</b> (скидка {disc}%)\n"
+        f"🏷 Цена за 1 мес.: <b>{price_1m} ₽</b> (скидка {disc}%)\n"
         f"💰 Суммарный баланс юзеров: <b>{round(total_bal, 2)} ₽</b>",
         reply_markup=back_kb("admin_menu"),
     )
@@ -1469,12 +1577,11 @@ async def cb_adm_toggle_trial(call: CallbackQuery):
 async def cb_adm_discount(call: CallbackQuery, state: FSMContext):
     if not is_admin(call.from_user.id):
         return
-    price, disc = get_month_price()
+    price_1m, disc = get_tariff_price(TARIFFS["1m"]["price"])
     await state.set_state(AdminStates.waiting_global_discount)
     await call.message.edit_text(
-        f"🏷 <b>Глобальная скидка на подписку</b>\n\n"
-        f"Базовая цена: <b>{BASE_MONTH_PRICE} ₽</b>\n"
-        f"Текущая скидка: <b>{disc}%</b> (итоговая цена: <b>{price} ₽</b>)\n\n"
+        f"🏷 <b>Глобальная скидка на все тарифы</b>\n\n"
+        f"Текущая скидка: <b>{disc}%</b> (1 мес. стоит <b>{price_1m} ₽</b> вместо {TARIFFS['1m']['price']} ₽)\n\n"
         f"Введите новый процент скидки от <code>0</code> до <code>90</code> (например: <code>25</code>, или <code>0</code> чтобы убрать скидку):",
         reply_markup=InlineKeyboardMarkup(
             inline_keyboard=[
@@ -1508,9 +1615,9 @@ async def msg_adm_global_discount(message: Message, state: FSMContext):
         return
     set_setting("global_discount", str(val))
     await state.clear()
-    price, _ = get_month_price()
+    price_1m, _ = get_tariff_price(TARIFFS["1m"]["price"])
     await message.answer(
-        f"✅ Глобальная скидка установлена: <b>{val}%</b>\nНовая цена подписки на 1 месяц: <b>{price} ₽</b>.",
+        f"✅ Глобальная скидка установлена: <b>{val}%</b>\nЦена тарифа 1 месяц теперь: <b>{price_1m} ₽</b>.",
         reply_markup=back_kb("admin_menu"),
     )
 
@@ -1608,7 +1715,7 @@ async def msg_adm_mass_extend_days(message: Message, state: FSMContext):
     )
 
 
-# --- Просмотр участников по страницам + управление конкретным пользователем ---
+# --- Просмотр участников по страницам + управление (баланс, подписка, снятие подписки, админка) ---
 @router.callback_query(F.data.startswith("adm_users:"))
 async def cb_adm_users(call: CallbackQuery):
     if not is_admin(call.from_user.id):
@@ -1627,7 +1734,7 @@ async def cb_adm_users(call: CallbackQuery):
     total_pages = max(1, (total + per_page - 1) // per_page)
     lines = [
         f"👥 <b>Участники бота</b> (всего: {total} | стр. {page + 1}/{total_pages})\n"
-        f"<i>Нажмите на пользователя ниже, чтобы выдать/забрать баланс или выдать подписку:</i>\n"
+        f"<i>Нажмите на пользователя, чтобы управлять балансом, подпиской или правами админа:</i>\n"
     ]
     kb_rows = []
     now_iso = datetime.utcnow().isoformat()
@@ -1640,12 +1747,13 @@ async def cb_adm_users(call: CallbackQuery):
                 "SELECT COUNT(*) FROM subscriptions WHERE user_id = ? AND sub_end > ?",
                 (uid, now_iso),
             ).fetchone()[0]
+            role_badge = "👑 " if is_owner(uid) else ("👮‍♂️ " if is_admin(uid) else "")
             icon = "✅" if cnt > 0 else "❌"
-            lines.append(f"{icon} <code>{uid}</code> — {uname} | <b>{r['balance']}₽</b>")
+            lines.append(f"{icon} {role_badge}<code>{uid}</code> — {uname} | <b>{r['balance']}₽</b>")
             kb_rows.append(
                 [
                     InlineKeyboardButton(
-                        text=f"{icon} {uname} ({r['balance']}₽)",
+                        text=f"{icon} {role_badge}{uname} ({r['balance']}₽)",
                         callback_data=f"adm_user_card:{uid}:{page}",
                     )
                 ]
@@ -1685,36 +1793,62 @@ async def _render_admin_user_card(target_msg_or_call, uid: int, back_page: int =
         sub_lines.append(f"• {s['title']} ({s['panel_name']}) — до {dt}")
     subs_block = "\n".join(sub_lines) if sub_lines else "• Подписок нет"
 
+    if is_owner(uid):
+        role_str = "👑 Владелец бота (защищён)"
+    elif is_admin(uid):
+        role_str = "👮‍♂️ Администратор"
+    else:
+        role_str = "👤 Пользователь"
+
     text = (
-        f"👤 <b>Управление пользователем</b>\n\n"
+        f"👤 <b>Карточка участника</b>\n\n"
         f"🆔 ID: <code>{uid}</code>\n"
         f"📝 Имя: {user.get('full_name') or '—'} (@{user.get('username') or '—'})\n"
+        f"🛡 Роль: <b>{role_str}</b>\n"
         f"💰 Баланс: <b>{user.get('balance', 0)} ₽</b>\n"
         f"🎁 Триал использован: {'Да' if user.get('trial_used') else 'Нет'}\n\n"
         f"<b>Подписки:</b>\n{subs_block}"
     )
 
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="➕ Выдать баланс", callback_data=f"adm_u_bal_add:{uid}"),
-                InlineKeyboardButton(text="➖ Забрать баланс", callback_data=f"adm_u_bal_sub:{uid}"),
-            ],
-            [
-                InlineKeyboardButton(text="🧹 Обнулить баланс", callback_data=f"adm_u_bal_zero:{uid}:{back_page}"),
-            ],
-            [
-                InlineKeyboardButton(text="🎁 Выдать подписку (30 дн.)", callback_data=f"adm_u_give_sub:{uid}:30"),
-                InlineKeyboardButton(text="📅 Свой срок подписки", callback_data=f"adm_u_sub_custom:{uid}"),
-            ],
-            [InlineKeyboardButton(text="↩️ К списку участников", callback_data=f"adm_users:{back_page}")],
-        ]
-    )
+    kb_rows = [
+        [
+            InlineKeyboardButton(text="➕ Выдать баланс", callback_data=f"adm_u_bal_add:{uid}"),
+            InlineKeyboardButton(text="➖ Забрать баланс", callback_data=f"adm_u_bal_sub:{uid}"),
+        ],
+        [
+            InlineKeyboardButton(text="🧹 Обнулить баланс", callback_data=f"adm_u_bal_zero:{uid}:{back_page}"),
+        ],
+        [
+            InlineKeyboardButton(text="🎁 Выдать подписку (30 дн.)", callback_data=f"adm_u_give_sub:{uid}:30"),
+            InlineKeyboardButton(text="📅 Свой срок", callback_data=f"adm_u_sub_custom:{uid}"),
+        ],
+    ]
 
+    if subs:
+        kb_rows.append(
+            [InlineKeyboardButton(text="🗑 Снять подписку у юзера", callback_data=f"adm_u_rem_sub_list:{uid}:{back_page}")]
+        )
+
+    # Кнопка выдачи/снятия админки (у владельца забрать нельзя)
+    if is_owner(uid):
+        kb_rows.append([InlineKeyboardButton(text="👑 Владелец (права защищены)", callback_data="adm_owner_protected")])
+    elif is_admin(uid):
+        kb_rows.append([InlineKeyboardButton(text="🚫 Снять админку", callback_data=f"adm_u_toggle_adm:{uid}:{back_page}")])
+    else:
+        kb_rows.append([InlineKeyboardButton(text="👮‍♂️ Выдать админку", callback_data=f"adm_u_toggle_adm:{uid}:{back_page}")])
+
+    kb_rows.append([InlineKeyboardButton(text="↩️ К списку участников", callback_data=f"adm_users:{back_page}")])
+
+    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
     if is_edit:
         await target_msg_or_call.message.edit_text(text, reply_markup=kb)
     else:
         await target_msg_or_call.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data == "adm_owner_protected")
+async def cb_adm_owner_protected(call: CallbackQuery):
+    await call.answer("👑 Это владелец бота. У него нельзя забрать админку или изменить права.", show_alert=True)
 
 
 @router.callback_query(F.data.startswith("adm_user_card:"))
@@ -1727,6 +1861,107 @@ async def cb_adm_user_card(call: CallbackQuery):
     await _render_admin_user_card(call, uid, back_page=page, is_edit=True)
 
 
+@router.callback_query(F.data.startswith("adm_u_toggle_adm:"))
+async def cb_adm_u_toggle_adm(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+    _, uid_str, page_str = call.data.split(":")
+    uid = int(uid_str)
+    page = int(page_str)
+
+    if is_owner(uid):
+        await call.answer("⛔ Нельзя забрать админку у владельца бота!", show_alert=True)
+        return
+
+    if is_admin(uid):
+        revoke_admin(uid)
+        await call.answer(f"🚫 Админка снята с пользователя {uid}.", show_alert=True)
+        try:
+            await call.bot.send_message(uid, "ℹ️ Ваши права администратора в боте Terrier VPN были сняты.")
+        except Exception:
+            pass
+    else:
+        grant_admin(uid, call.from_user.id)
+        await call.answer(f"👮‍♂️ Пользователю {uid} выдана админка!", show_alert=True)
+        try:
+            await call.bot.send_message(
+                uid,
+                "👮‍♂️ <b>Вам выданы права администратора в Terrier VPN!</b>\n"
+                "Нажмите /start, чтобы открыть кнопку <b>«⚙️ Админ-панель»</b> в главном меню.",
+            )
+        except Exception:
+            pass
+
+    await _render_admin_user_card(call, uid, back_page=page, is_edit=True)
+
+
+# --- Снятие подписки у пользователя ---
+@router.callback_query(F.data.startswith("adm_u_rem_sub_list:"))
+async def cb_adm_u_rem_sub_list(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+    _, uid_str, page_str = call.data.split(":")
+    uid = int(uid_str)
+    page = int(page_str)
+    subs = get_user_subscriptions(uid)
+
+    if not subs:
+        await call.answer("У пользователя нет активных подписок.", show_alert=True)
+        await _render_admin_user_card(call, uid, back_page=page, is_edit=True)
+        return
+
+    rows = []
+    for s in subs:
+        try:
+            dt = datetime.fromisoformat(s["sub_end"]).strftime("%d.%m.%Y")
+        except ValueError:
+            dt = s["sub_end"]
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🗑 Снять: {s['title']} (до {dt})",
+                    callback_data=f"adm_u_rem_sub_exec:{uid}:{s['id']}:{page}",
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="↩️ Назад в карточку", callback_data=f"adm_user_card:{uid}:{page}")])
+
+    await call.message.edit_text(
+        f"🗑 <b>Выберите подписку пользователя <code>{uid}</code> для снятия:</b>\n"
+        f"<i>Подписка будет удалена из бота и отключена в панели H1.</i>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+@router.callback_query(F.data.startswith("adm_u_rem_sub_exec:"))
+async def cb_adm_u_rem_sub_exec(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+    _, uid_str, sub_id_str, page_str = call.data.split(":")
+    uid = int(uid_str)
+    sub_id = int(sub_id_str)
+    page = int(page_str)
+
+    sub = get_subscription_by_id(sub_id)
+    if not sub or sub["user_id"] != uid:
+        await call.answer("❌ Подписка уже удалена.", show_alert=True)
+        await _render_admin_user_card(call, uid, back_page=page, is_edit=True)
+        return
+
+    await call.answer("⏳ Снимаем подписку...")
+    await h1_delete_or_disable_client(sub["panel_name"])
+    delete_subscription_record(sub_id, uid)
+
+    try:
+        await call.bot.send_message(uid, f"ℹ️ Администратор аннулировал вашу подписку <b>{sub['title']}</b>.")
+    except Exception:
+        pass
+
+    await call.answer("✅ Подписка снята и отключена в панели!", show_alert=True)
+    await _render_admin_user_card(call, uid, back_page=page, is_edit=True)
+
+
+# --- Управление балансом и выдачей подписки в карточке юзера ---
 @router.callback_query(F.data.startswith("adm_u_bal_zero:"))
 async def cb_adm_u_bal_zero(call: CallbackQuery):
     if not is_admin(call.from_user.id):
@@ -1734,6 +1969,9 @@ async def cb_adm_u_bal_zero(call: CallbackQuery):
     _, uid_str, page_str = call.data.split(":")
     uid = int(uid_str)
     page = int(page_str)
+    if is_owner(uid) and call.from_user.id != OWNER_ID:
+        await call.answer("⛔ Нельзя изменять баланс владельца бота.", show_alert=True)
+        return
     with db_conn() as conn:
         conn.execute("UPDATE users SET balance = 0 WHERE user_id = ?", (uid,))
         conn.commit()
@@ -1759,6 +1997,9 @@ async def cb_adm_u_bal_sub(call: CallbackQuery, state: FSMContext):
     if not is_admin(call.from_user.id):
         return
     uid = int(call.data.split(":")[1])
+    if is_owner(uid) and call.from_user.id != OWNER_ID:
+        await call.answer("⛔ Нельзя забирать баланс у владельца бота.", show_alert=True)
+        return
     await state.set_state(AdminStates.waiting_user_balance_delta)
     await state.update_data(target_uid=uid, mode="sub")
     await call.message.edit_text(
@@ -1793,6 +2034,9 @@ async def msg_adm_user_balance_delta(message: Message, state: FSMContext):
             pass
         await message.answer(f"✅ Пользователю <code>{uid}</code> зачислено <b>{amount} рублей</b>.")
     else:
+        if is_owner(uid) and message.from_user.id != OWNER_ID:
+            await message.answer("⛔ Нельзя забирать баланс у владельца бота.")
+            return
         update_balance(uid, -amount)
         await message.answer(f"✅ У пользователя <code>{uid}</code> списано <b>{amount} рублей</b>.")
 
@@ -1811,8 +2055,8 @@ async def cb_adm_u_give_sub(call: CallbackQuery):
     ok, res_or_err, vpn_uuid, panel_name = await h1_create_client(
         user_id=uid,
         days=days,
-        device_limit=BASE_MONTH_DEVICES,
-        traffic_limit_gb=BASE_MONTH_GB,
+        device_limit=TARIFFS["1m"]["devices"],
+        traffic_limit_gb=TARIFFS["1m"]["gb"],
     )
     if not ok:
         await call.answer(f"❌ Ошибка H1: {res_or_err}", show_alert=True)
@@ -1824,8 +2068,8 @@ async def cb_adm_u_give_sub(call: CallbackQuery):
         vpn_uuid=vpn_uuid,
         sub_url=res_or_err,
         days=days,
-        device_limit=BASE_MONTH_DEVICES,
-        traffic_limit_gb=BASE_MONTH_GB,
+        device_limit=TARIFFS["1m"]["devices"],
+        traffic_limit_gb=TARIFFS["1m"]["gb"],
     )
     try:
         await call.bot.send_message(
@@ -1872,8 +2116,8 @@ async def msg_adm_user_sub_days(message: Message, state: FSMContext):
     ok, res_or_err, vpn_uuid, panel_name = await h1_create_client(
         user_id=uid,
         days=days,
-        device_limit=BASE_MONTH_DEVICES,
-        traffic_limit_gb=BASE_MONTH_GB,
+        device_limit=TARIFFS["1m"]["devices"],
+        traffic_limit_gb=TARIFFS["1m"]["gb"],
     )
     if not ok:
         await message.answer(f"❌ Ошибка H1: {res_or_err}", reply_markup=back_kb("admin_menu"))
@@ -1885,8 +2129,8 @@ async def msg_adm_user_sub_days(message: Message, state: FSMContext):
         vpn_uuid=vpn_uuid,
         sub_url=res_or_err,
         days=days,
-        device_limit=BASE_MONTH_DEVICES,
-        traffic_limit_gb=BASE_MONTH_GB,
+        device_limit=TARIFFS["1m"]["devices"],
+        traffic_limit_gb=TARIFFS["1m"]["gb"],
     )
     try:
         await message.bot.send_message(
@@ -1925,7 +2169,7 @@ async def msg_adm_find_user(message: Message, state: FSMContext):
     await _render_admin_user_card(message, uid, back_page=0, is_edit=False)
 
 
-# --- Быстрая выдача/списание баланса по ID из главного меню админки ---
+# --- Быстрая выдача/списание баланса по ID ---
 @router.callback_query(F.data == "adm_add_bal")
 async def cb_adm_add_bal(call: CallbackQuery, state: FSMContext):
     if not is_admin(call.from_user.id):
@@ -1957,6 +2201,10 @@ async def msg_adm_add_bal(message: Message, state: FSMContext):
     user = get_user(uid)
     if not user:
         await message.answer("❌ Пользователь с таким ID ещё не запускал бота.")
+        return
+
+    if amount < 0 and is_owner(uid) and message.from_user.id != OWNER_ID:
+        await message.answer("⛔ Нельзя забирать баланс у владельца бота.")
         return
 
     update_balance(uid, amount)
@@ -2119,13 +2367,13 @@ async def cb_adm_admins(call: CallbackQuery, state: FSMContext):
     kb_rows = []
     for r in rows:
         aid = r["user_id"]
-        if aid in INITIAL_ADMINS:
-            lines.append(f"• <code>{aid}</code> (главный админ)")
+        if is_owner(aid) or aid in INITIAL_ADMINS:
+            lines.append(f"• <code>{aid}</code> (👑 владелец — снять нельзя)")
         else:
             lines.append(f"• <code>{aid}</code>")
             kb_rows.append([InlineKeyboardButton(text=f"🗑 Снять админа {aid}", callback_data=f"adm_del_admin:{aid}")])
 
-    lines.append("\nЧтобы добавить нового админа, отправьте его Telegram ID:")
+    lines.append("\nЧтобы выдать админку, отправьте Telegram ID пользователя или выберите его в «👥 Участники»:")
     kb_rows.append([InlineKeyboardButton(text="↩️ В админку", callback_data="admin_menu")])
 
     await state.set_state(AdminStates.waiting_new_admin)
@@ -2137,13 +2385,11 @@ async def cb_adm_del_admin(call: CallbackQuery, state: FSMContext):
     if not is_admin(call.from_user.id):
         return
     aid = int(call.data.split(":")[1])
-    if aid in INITIAL_ADMINS:
-        await call.answer("⛔ Нельзя удалить главного администратора.", show_alert=True)
+    if is_owner(aid) or aid in INITIAL_ADMINS:
+        await call.answer("⛔ Нельзя снять админку у владельца бота!", show_alert=True)
         return
-    with db_conn() as conn:
-        conn.execute("DELETE FROM admins WHERE user_id = ?", (aid,))
-        conn.commit()
-    await call.answer(f"🗑 Администратор {aid} удалён.", show_alert=True)
+    revoke_admin(aid)
+    await call.answer(f"🗑 Администратор {aid} снят.", show_alert=True)
     await cb_adm_admins(call, state)
 
 
@@ -2155,13 +2401,16 @@ async def msg_adm_new_admin(message: Message, state: FSMContext):
         await message.answer("⚠️ Отправьте числовой Telegram ID.")
         return
     new_id = int(message.text.strip())
-    with db_conn() as conn:
-        conn.execute(
-            "INSERT OR IGNORE INTO admins (user_id, added_by, added_at) VALUES (?, ?, ?)",
-            (new_id, message.from_user.id, datetime.utcnow().isoformat()),
-        )
-        conn.commit()
+    grant_admin(new_id, message.from_user.id)
     await state.clear()
+    try:
+        await message.bot.send_message(
+            new_id,
+            "👮‍♂️ <b>Вам выданы права администратора в Terrier VPN!</b>\n"
+            "Нажмите /start, чтобы открыть <b>«⚙️ Админ-панель»</b>.",
+        )
+    except Exception:
+        pass
     await message.answer(
         f"✅ Пользователь <code>{new_id}</code> назначен администратором!",
         reply_markup=back_kb("admin_menu"),
