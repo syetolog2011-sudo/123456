@@ -6,10 +6,10 @@ import uuid
 from datetime import datetime, timedelta
 
 import aiohttp
-from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
+from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.filters import CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
@@ -27,11 +27,12 @@ load_dotenv()
 
 # ================= НАСТРОЙКИ =================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-PANEL_URL = os.getenv("PANEL_URL", "https://de2.h1cloud.biz").rstrip("/")
+PANEL_URL = os.getenv("PANEL_URL", "https://s-25174.de2.hopnode.icu/api").rstrip("/")
 PANEL_API_KEY = os.getenv("PANEL_API_KEY", "")
 
-ADMIN_IDS = [1991878700]  # Доступ только для тебя
-DB_NAME = "database.db"
+SUPER_ADMIN_ID = 1991878700  # Главный владелец (нельзя снять админку)
+DATA_DIR = "data"
+DB_NAME = os.path.join(DATA_DIR, "database.db")
 BANNER_PATH = "main_menu.jpg"
 
 TARIFFS = {
@@ -50,17 +51,9 @@ logging.basicConfig(level=logging.INFO)
 router = Router()
 
 
-# ================= ПРИВАТНЫЙ ДОСТУП =================
-class OnlyAdminMiddleware(BaseMiddleware):
-    async def __call__(self, handler, event, data):
-        user = data.get("event_from_user")
-        if user and user.id not in ADMIN_IDS:
-            return
-        return await handler(event, data)
-
-
-# ================= БАЗА ДАННЫХ =================
+# ================= БАЗА ДАННЫХ (В ПАПКЕ data/) =================
 def init_db():
+    os.makedirs(DATA_DIR, exist_ok=True)
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
     cursor.execute("""
@@ -72,9 +65,16 @@ def init_db():
             sub_end TEXT,
             vpn_key TEXT,
             vpn_uuid TEXT,
+            is_admin INTEGER DEFAULT 0,
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
         )
     """)
+    # Безопасное добавление колонки is_admin, если база уже существовала
+    try:
+        cursor.execute("ALTER TABLE users ADD COLUMN is_admin INTEGER DEFAULT 0")
+    except sqlite3.OperationalError:
+        pass
+
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS promocodes (
             code TEXT PRIMARY KEY,
@@ -89,6 +89,32 @@ def init_db():
             PRIMARY KEY (user_id, code)
         )
     """)
+    # Гарантируем, что главный владелец есть в базе и является админом
+    cursor.execute(
+        "INSERT OR IGNORE INTO users (user_id, is_admin) VALUES (?, 1)",
+        (SUPER_ADMIN_ID,),
+    )
+    cursor.execute("UPDATE users SET is_admin = 1 WHERE user_id = ?", (SUPER_ADMIN_ID,))
+    conn.commit()
+    conn.close()
+
+
+def is_admin(user_id: int) -> bool:
+    if user_id == SUPER_ADMIN_ID:
+        return True
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+    cursor.execute("SELECT is_admin FROM users WHERE user_id = ?", (user_id,))
+    row = cursor.fetchone()
+    conn.close()
+    return bool(row and row[0] == 1)
+
+
+def set_admin_status(user_id: int, status: int):
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+    cursor.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+    cursor.execute("UPDATE users SET is_admin = ? WHERE user_id = ?", (status, user_id))
     conn.commit()
     conn.close()
 
@@ -98,13 +124,17 @@ def add_user(user_id: int, username: str | None = None, referrer_id: int | None 
     cursor = conn.cursor()
     cursor.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,))
     if not cursor.fetchone():
+        adm = 1 if user_id == SUPER_ADMIN_ID else 0
         cursor.execute(
-            "INSERT INTO users (user_id, username, referrer_id) VALUES (?, ?, ?)",
-            (user_id, username, referrer_id),
+            "INSERT INTO users (user_id, username, referrer_id, is_admin) VALUES (?, ?, ?, ?)",
+            (user_id, username, referrer_id, adm),
         )
         conn.commit()
         conn.close()
         return True
+    if username:
+        cursor.execute("UPDATE users SET username = ? WHERE user_id = ?", (username, user_id))
+        conn.commit()
     conn.close()
     return False
 
@@ -191,13 +221,14 @@ def activate_promocode(user_id: int, code: str) -> tuple[bool, str | float]:
     return True, amount
 
 
-def get_all_users() -> list[int]:
+def get_all_users_full() -> list[dict]:
     conn = sqlite3.connect(DB_NAME)
+    conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
-    cursor.execute("SELECT user_id FROM users")
-    users = [r[0] for r in cursor.fetchall()]
+    cursor.execute("SELECT * FROM users ORDER BY created_at DESC")
+    rows = [dict(r) for r in cursor.fetchall()]
     conn.close()
-    return users
+    return rows
 
 
 def get_stats() -> dict:
@@ -207,8 +238,10 @@ def get_stats() -> dict:
     total = cursor.fetchone()[0]
     cursor.execute("SELECT COUNT(*) FROM users WHERE sub_end > ?", (datetime.now().isoformat(),))
     active = cursor.fetchone()[0]
+    cursor.execute("SELECT COUNT(*) FROM users WHERE is_admin = 1")
+    admins = cursor.fetchone()[0]
     conn.close()
-    return {"total": total, "active": active}
+    return {"total": total, "active": active, "admins": admins}
 
 
 # ================= API ПАНЕЛИ H1/VLESS =================
@@ -225,7 +258,7 @@ async def create_vpn_key(user_id: int, days: int = 30) -> tuple[str, str]:
     try:
         async with aiohttp.ClientSession() as session:
             async with session.post(
-                f"{PANEL_URL}/api/v1/clients",
+                f"{PANEL_URL}/v1/clients",
                 json=payload,
                 headers=headers,
                 timeout=15,
@@ -238,7 +271,7 @@ async def create_vpn_key(user_id: int, days: int = 30) -> tuple[str, str]:
     except Exception as e:
         logging.error(f"Panel API error: {e}")
 
-    domain = PANEL_URL.replace("https://", "").replace("http://", "")
+    domain = PANEL_URL.replace("https://", "").replace("http://", "").split("/")[0]
     fallback_link = (
         f"vless://{client_uuid}@{domain}:443"
         f"?security=tls&type=tcp&headerType=none#TerrierVPN-{user_id}"
@@ -255,6 +288,7 @@ class AdminStates(StatesGroup):
     waiting_give_bal = State()
     waiting_new_promo = State()
     waiting_broadcast = State()
+    waiting_toggle_admin = State()
 
 
 # ================= КЛАВИАТУРЫ =================
@@ -271,7 +305,7 @@ def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
         ],
         [InlineKeyboardButton(text="📖 Инструкция подключения", callback_data="guide")],
     ]
-    if user_id in ADMIN_IDS:
+    if is_admin(user_id):
         buttons.append([InlineKeyboardButton(text="⚙️ Админ-панель", callback_data="admin_panel")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
@@ -540,12 +574,14 @@ async def cb_guide(call: CallbackQuery):
 # ================= АДМИН-ПАНЕЛЬ =================
 @router.callback_query(F.data == "admin_panel")
 async def cb_admin_panel(call: CallbackQuery, state: FSMContext):
-    if call.from_user.id not in ADMIN_IDS:
+    if not is_admin(call.from_user.id):
         return
     await state.clear()
     stats = get_stats()
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
+            [InlineKeyboardButton(text="👥 Список участников", callback_data="adm_users_0")],
+            [InlineKeyboardButton(text="🛡 Выдать / Снять админку", callback_data="adm_toggle_admin")],
             [InlineKeyboardButton(text="💸 Выдать баланс", callback_data="adm_give_bal")],
             [InlineKeyboardButton(text="🎟 Создать промокод", callback_data="adm_new_promo")],
             [InlineKeyboardButton(text="📢 Сделать рассылку", callback_data="adm_broadcast")],
@@ -559,14 +595,110 @@ async def cb_admin_panel(call: CallbackQuery, state: FSMContext):
     await call.message.answer(
         f"⚙️ <b>Админ-панель Terrier VPN</b>\n\n"
         f"👤 Всего пользователей: <b>{stats['total']}</b>\n"
-        f"🟢 Активных подписок: <b>{stats['active']}</b>",
+        f"🟢 Активных подписок: <b>{stats['active']}</b>\n"
+        f"🛡 Администраторов: <b>{stats['admins']}</b>",
         reply_markup=kb,
     )
 
 
+@router.callback_query(F.data.startswith("adm_users_"))
+async def cb_adm_users(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return
+    page = int(call.data.split("_")[-1])
+    users = get_all_users_full()
+    per_page = 10
+    total_pages = max(1, (len(users) + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+
+    chunk = users[page * per_page : (page + 1) * per_page]
+    lines = [f"👥 <b>Участники бота (стр. {page + 1}/{total_pages}, всего {len(users)}):</b>\n"]
+
+    now = datetime.now()
+    for u in chunk:
+        uname = f"@{u['username']}" if u.get("username") else "без юзернейма"
+        role = " 🛡<b>[АДМИН]</b>" if u.get("is_admin") or u["user_id"] == SUPER_ADMIN_ID else ""
+        sub = "❌"
+        if u.get("sub_end"):
+            try:
+                dt = datetime.fromisoformat(u["sub_end"])
+                if dt > now:
+                    sub = f"✅ до {dt.strftime('%d.%m')}"
+            except ValueError:
+                pass
+        lines.append(
+            f"• <code>{u['user_id']}</code> ({uname}){role}\n"
+            f"   Баланс: <b>{u['balance']:.0f} ₽</b> | Подписка: {sub}"
+        )
+
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="⬅️ Назад", callback_data=f"adm_users_{page - 1}"))
+    if page < total_pages - 1:
+        nav.append(InlineKeyboardButton(text="Вперед ➡️", callback_data=f"adm_users_{page + 1}"))
+
+    kb_rows = []
+    if nav:
+        kb_rows.append(nav)
+    kb_rows.append([InlineKeyboardButton(text="◀️ В админку", callback_data="admin_panel")])
+
+    await call.message.edit_text(
+        "\n".join(lines),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows),
+    )
+
+
+@router.callback_query(F.data == "adm_toggle_admin")
+async def cb_adm_toggle_admin(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return
+    await state.set_state(AdminStates.waiting_toggle_admin)
+    await call.message.edit_text(
+        "🛡 Введите Telegram ID пользователя, чтобы выдать или забрать права администратора "
+        "(например: <code>123456789</code>):\n\n"
+        "<i>Если пользователь уже админ — права будут сняты.</i>",
+        reply_markup=back_kb("admin_panel"),
+    )
+
+
+@router.message(AdminStates.waiting_toggle_admin)
+async def msg_adm_toggle_admin(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return
+    raw = (message.text or "").strip()
+    if not raw.isdigit():
+        await message.answer("❌ ID должен состоять только из цифр.")
+        return
+
+    target_id = int(raw)
+    if target_id == SUPER_ADMIN_ID:
+        await state.clear()
+        await message.answer(
+            "❌ Нельзя снять права с главного владельца бота.",
+            reply_markup=back_kb("admin_panel"),
+        )
+        return
+
+    currently_admin = is_admin(target_id)
+    new_status = 0 if currently_admin else 1
+    set_admin_status(target_id, new_status)
+    await state.clear()
+
+    if new_status == 1:
+        await message.answer(
+            f"✅ Пользователю <code>{target_id}</code> <b>выданы</b> права администратора!",
+            reply_markup=back_kb("admin_panel"),
+        )
+    else:
+        await message.answer(
+            f"⚠️ У пользователя <code>{target_id}</code> <b>отозваны</b> права администратора.",
+            reply_markup=back_kb("admin_panel"),
+        )
+
+
 @router.callback_query(F.data == "adm_give_bal")
 async def cb_adm_give_bal(call: CallbackQuery, state: FSMContext):
-    if call.from_user.id not in ADMIN_IDS:
+    if not is_admin(call.from_user.id):
         return
     await state.set_state(AdminStates.waiting_give_bal)
     await call.message.edit_text(
@@ -577,7 +709,7 @@ async def cb_adm_give_bal(call: CallbackQuery, state: FSMContext):
 
 @router.message(AdminStates.waiting_give_bal)
 async def msg_adm_give_bal(message: Message, state: FSMContext):
-    if message.from_user.id not in ADMIN_IDS:
+    if not is_admin(message.from_user.id):
         return
     parts = (message.text or "").split()
     if len(parts) != 2 or not parts[0].isdigit():
@@ -595,7 +727,7 @@ async def msg_adm_give_bal(message: Message, state: FSMContext):
 
 @router.callback_query(F.data == "adm_new_promo")
 async def cb_adm_new_promo(call: CallbackQuery, state: FSMContext):
-    if call.from_user.id not in ADMIN_IDS:
+    if not is_admin(call.from_user.id):
         return
     await state.set_state(AdminStates.waiting_new_promo)
     await call.message.edit_text(
@@ -606,7 +738,7 @@ async def cb_adm_new_promo(call: CallbackQuery, state: FSMContext):
 
 @router.message(AdminStates.waiting_new_promo)
 async def msg_adm_new_promo(message: Message, state: FSMContext):
-    if message.from_user.id not in ADMIN_IDS:
+    if not is_admin(message.from_user.id):
         return
     parts = (message.text or "").split()
     if len(parts) != 3 or not parts[2].isdigit():
@@ -623,7 +755,7 @@ async def msg_adm_new_promo(message: Message, state: FSMContext):
 
 @router.callback_query(F.data == "adm_broadcast")
 async def cb_adm_broadcast(call: CallbackQuery, state: FSMContext):
-    if call.from_user.id not in ADMIN_IDS:
+    if not is_admin(call.from_user.id):
         return
     await state.set_state(AdminStates.waiting_broadcast)
     await call.message.edit_text(
@@ -634,13 +766,13 @@ async def cb_adm_broadcast(call: CallbackQuery, state: FSMContext):
 
 @router.message(AdminStates.waiting_broadcast)
 async def msg_adm_broadcast(message: Message, state: FSMContext):
-    if message.from_user.id not in ADMIN_IDS:
+    if not is_admin(message.from_user.id):
         return
-    users = get_all_users()
+    users = get_all_users_full()
     sent = 0
-    for uid in users:
+    for u in users:
         try:
-            await message.bot.send_message(uid, message.text or "")
+            await message.bot.send_message(u["user_id"], message.text or "")
             sent += 1
         except Exception:
             pass
@@ -658,9 +790,6 @@ async def main():
     init_db()
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
-
-    dp.message.middleware(OnlyAdminMiddleware())
-    dp.callback_query.middleware(OnlyAdminMiddleware())
     dp.include_router(router)
 
     await bot.delete_webhook(drop_pending_updates=True)
