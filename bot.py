@@ -2,13 +2,14 @@ import asyncio
 import logging
 import os
 import sqlite3
+import time
 import uuid
 from datetime import datetime, timedelta
 
 import aiohttp
-from aiogram import Bot, Dispatcher, F, Router
+from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
+from aiogram.enums import ChatMemberStatus, ParseMode
 from aiogram.filters import CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -27,18 +28,28 @@ load_dotenv()
 
 # ================= НАСТРОЙКИ =================
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+# Обязательно с /api на конце, например: https://s-25174.de2.hopnode.icu/api
 PANEL_URL = os.getenv("PANEL_URL", "https://s-25174.de2.hopnode.icu/api").rstrip("/")
 PANEL_API_KEY = os.getenv("PANEL_API_KEY", "")
 
-SUPER_ADMIN_ID = 1991878700  # Главный владелец (нельзя снять админку)
+REQUIRED_CHANNEL_USERNAME = "@TerrierVpn"
+REQUIRED_CHANNEL_URL = "https://t.me/TerrierVpn"
+
+SUPER_ADMIN_ID = 1991878700
 DATA_DIR = "data"
 DB_NAME = os.path.join(DATA_DIR, "database.db")
 BANNER_PATH = "main_menu.jpg"
 
+# Параметры пробной подписки
+TRIAL_DAYS = 3
+TRIAL_DEVICES = 3
+TRIAL_GB = 10
+
+# Платные тарифы (traffic_gb: 0 = безлимит)
 TARIFFS = {
-    "1m": {"name": "1 месяц", "days": 30, "price": 150},
-    "3m": {"name": "3 месяца", "days": 90, "price": 400},
-    "6m": {"name": "6 месяцев", "days": 180, "price": 750},
+    "1m": {"name": "1 месяц (3 устр.)", "days": 30, "price": 150, "devices": 3, "gb": 0},
+    "3m": {"name": "3 месяца (3 устр.)", "days": 90, "price": 400, "devices": 3, "gb": 0},
+    "6m": {"name": "6 месяцев (5 устр.)", "days": 180, "price": 750, "devices": 5, "gb": 0},
 }
 
 STARS_PACKS = {
@@ -49,6 +60,27 @@ STARS_PACKS = {
 
 logging.basicConfig(level=logging.INFO)
 router = Router()
+
+# Защита от двойного нажатия и параллельных запросов
+LAST_CLICK_TIME: dict[int, float] = {}
+PROCESSING_USERS: set[int] = set()
+
+
+# ================= MIDDLEWARE ЗАЩИТЫ ОТ ДАБЛ-КЛИКА =================
+class AntiDoubleClickMiddleware(BaseMiddleware):
+    def __init__(self, cooldown: float = 1.2):
+        self.cooldown = cooldown
+
+    async def __call__(self, handler, event, data):
+        user = data.get("event_from_user")
+        if user and isinstance(event, CallbackQuery):
+            now = time.monotonic()
+            last = LAST_CLICK_TIME.get(user.id, 0.0)
+            if now - last < self.cooldown:
+                await event.answer("⏳ Не нажимайте так часто...", show_alert=False)
+                return
+            LAST_CLICK_TIME[user.id] = now
+        return await handler(event, data)
 
 
 # ================= БАЗА ДАННЫХ (В ПАПКЕ data/) =================
@@ -65,15 +97,21 @@ def init_db():
             sub_end TEXT,
             vpn_key TEXT,
             vpn_uuid TEXT,
+            panel_name TEXT,
+            trial_used INTEGER DEFAULT 0,
             is_admin INTEGER DEFAULT 0,
             created_at TEXT DEFAULT CURRENT_TIMESTAMP
         )
     """)
-    # Безопасное добавление колонки is_admin, если база уже существовала
-    try:
-        cursor.execute("ALTER TABLE users ADD COLUMN is_admin INTEGER DEFAULT 0")
-    except sqlite3.OperationalError:
-        pass
+    for col_sql in [
+        "ALTER TABLE users ADD COLUMN is_admin INTEGER DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN trial_used INTEGER DEFAULT 0",
+        "ALTER TABLE users ADD COLUMN panel_name TEXT",
+    ]:
+        try:
+            cursor.execute(col_sql)
+        except sqlite3.OperationalError:
+            pass
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS promocodes (
@@ -89,7 +127,6 @@ def init_db():
             PRIMARY KEY (user_id, code)
         )
     """)
-    # Гарантируем, что главный владелец есть в базе и является админом
     cursor.execute(
         "INSERT OR IGNORE INTO users (user_id, is_admin) VALUES (?, 1)",
         (SUPER_ADMIN_ID,),
@@ -157,7 +194,14 @@ def update_balance(user_id: int, amount: float):
     conn.close()
 
 
-def set_subscription(user_id: int, days: int, vpn_key: str, vpn_uuid: str) -> str:
+def set_subscription(
+    user_id: int,
+    days: int,
+    vpn_key: str,
+    vpn_uuid: str,
+    panel_name: str,
+    mark_trial: bool = False,
+) -> str:
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
     user = get_user(user_id)
@@ -173,10 +217,20 @@ def set_subscription(user_id: int, days: int, vpn_key: str, vpn_uuid: str) -> st
         start_from = now
 
     new_end = (start_from + timedelta(days=days)).isoformat()
-    cursor.execute(
-        "UPDATE users SET sub_end = ?, vpn_key = ?, vpn_uuid = ? WHERE user_id = ?",
-        (new_end, vpn_key, vpn_uuid, user_id),
-    )
+    if mark_trial:
+        cursor.execute(
+            """UPDATE users
+               SET sub_end = ?, vpn_key = ?, vpn_uuid = ?, panel_name = ?, trial_used = 1
+               WHERE user_id = ?""",
+            (new_end, vpn_key, vpn_uuid, panel_name, user_id),
+        )
+    else:
+        cursor.execute(
+            """UPDATE users
+               SET sub_end = ?, vpn_key = ?, vpn_uuid = ?, panel_name = ?
+               WHERE user_id = ?""",
+            (new_end, vpn_key, vpn_uuid, panel_name, user_id),
+        )
     conn.commit()
     conn.close()
     return new_end
@@ -244,39 +298,121 @@ def get_stats() -> dict:
     return {"total": total, "active": active, "admins": admins}
 
 
-# ================= API ПАНЕЛИ H1/VLESS =================
-async def create_vpn_key(user_id: int, days: int = 30) -> tuple[str, str]:
-    client_uuid = str(uuid.uuid4())
-    email = f"terrier_{user_id}_{client_uuid[:6]}"
+# ================= API ПАНЕЛИ H1 (СОЗДАНИЕ / ПРОДЛЕНИЕ) =================
+async def provision_h1_subscription(
+    user_id: int,
+    days: int,
+    device_limit: int = 3,
+    traffic_limit_gb: int = 0,
+) -> tuple[bool, str, str, str]:
+    """
+    Создает или продлевает клиента в H1 Panel API.
+    Возвращает: (успех, ссылка_подписки_или_ошибка, uuid, имя_клиента_в_панели)
+    """
+    user = get_user(user_id)
+    client_name = (user.get("panel_name") if user else None) or f"tg_{user_id}"
     headers = {
         "Authorization": f"Bearer {PANEL_API_KEY}",
-        "X-API-Key": PANEL_API_KEY,
         "Content-Type": "application/json",
     }
-    payload = {"id": client_uuid, "email": email, "days": days}
 
-    try:
-        async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession() as session:
+        # 1. Если у клиента уже есть запись в панели — пробуем продлить через PATCH /clients/{name}
+        if user and user.get("panel_name") and user.get("vpn_key"):
+            patch_payload = {
+                "days": days,
+                "device_limit": device_limit,
+                "traffic_limit_gb": traffic_limit_gb,
+            }
+            try:
+                async with session.patch(
+                    f"{PANEL_URL}/clients/{client_name}",
+                    json=patch_payload,
+                    headers=headers,
+                    timeout=15,
+                ) as resp:
+                    data = await resp.json()
+                    if resp.status == 200 and data.get("ok"):
+                        client = data.get("client", {})
+                        sub_url = (
+                            client.get("subscription_url")
+                            or client.get("sub_url")
+                            or user["vpn_key"]
+                        )
+                        c_uuid = client.get("uuid") or user.get("vpn_uuid") or ""
+                        return True, sub_url, c_uuid, client_name
+            except Exception as e:
+                logging.warning(f"H1 PATCH failed, fallback to create: {e}")
+
+        # 2. Создаем нового клиента через POST /create
+        new_uuid = str(uuid.uuid4())
+        create_payload = {
+            "name": client_name,
+            "uuid": new_uuid,
+            "days": days,
+            "device_limit": device_limit,
+            "traffic_limit_gb": traffic_limit_gb,
+        }
+        try:
             async with session.post(
-                f"{PANEL_URL}/v1/clients",
-                json=payload,
+                f"{PANEL_URL}/create",
+                json=create_payload,
                 headers=headers,
                 timeout=15,
             ) as resp:
-                if resp.status in (200, 201):
-                    data = await resp.json()
-                    link = data.get("link") or data.get("vless") or data.get("subscription_url")
-                    if link:
-                        return link, client_uuid
-    except Exception as e:
-        logging.error(f"Panel API error: {e}")
+                data = await resp.json()
+                # Если имя уже занято (409), пробуем с уникальным суффиксом
+                if resp.status == 409:
+                    client_name = f"tg_{user_id}_{new_uuid[:4]}"
+                    create_payload["name"] = client_name
+                    async with session.post(
+                        f"{PANEL_URL}/create",
+                        json=create_payload,
+                        headers=headers,
+                        timeout=15,
+                    ) as resp2:
+                        data = await resp2.json()
+                        if resp2.status in (200, 201) and data.get("ok"):
+                            client = data.get("client", {})
+                            sub_url = client.get("subscription_url") or client.get("sub_url") or ""
+                            return True, sub_url, client.get("uuid", new_uuid), client_name
 
-    domain = PANEL_URL.replace("https://", "").replace("http://", "").split("/")[0]
-    fallback_link = (
-        f"vless://{client_uuid}@{domain}:443"
-        f"?security=tls&type=tcp&headerType=none#TerrierVPN-{user_id}"
+                if resp.status in (200, 201) and data.get("ok"):
+                    client = data.get("client", {})
+                    sub_url = client.get("subscription_url") or client.get("sub_url") or ""
+                    return True, sub_url, client.get("uuid", new_uuid), client_name
+
+                err_msg = data.get("error", f"HTTP {resp.status}")
+                logging.error(f"H1 create error: {err_msg} | response: {data}")
+                return False, f"Ошибка панели H1: {err_msg}", "", client_name
+        except Exception as e:
+            logging.error(f"H1 connection error: {e}")
+            return False, f"Нет связи с панелью H1: {e}", "", client_name
+
+
+# ================= ПРОВЕРКА ПОДПИСКИ НА КАНАЛ =================
+async def check_channel_subscription(bot: Bot, user_id: int) -> bool:
+    if user_id == SUPER_ADMIN_ID:
+        return True
+    try:
+        member = await bot.get_chat_member(chat_id=REQUIRED_CHANNEL_USERNAME, user_id=user_id)
+        return member.status in (
+            ChatMemberStatus.MEMBER,
+            ChatMemberStatus.ADMINISTRATOR,
+            ChatMemberStatus.CREATOR,
+        )
+    except Exception as e:
+        logging.warning(f"Check sub error for {user_id}: {e}")
+        return False
+
+
+def sub_required_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📢 Подписаться на Terrier VPN", url=REQUIRED_CHANNEL_URL)],
+            [InlineKeyboardButton(text="✅ Я подписался", callback_data="check_sub")],
+        ]
     )
-    return fallback_link, client_uuid
 
 
 # ================= FSM СОСТОЯНИЯ =================
@@ -293,10 +429,22 @@ class AdminStates(StatesGroup):
 
 # ================= КЛАВИАТУРЫ =================
 def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
-    buttons = [
+    user = get_user(user_id)
+    buttons = []
+
+    # Показываем кнопку триала только тем, кто ещё не брал пробную подписку
+    if not user or not user.get("trial_used"):
+        buttons.append([
+            InlineKeyboardButton(
+                text=f"🎁 Пробная подписка ({TRIAL_DEVICES} устр. / {TRIAL_GB} ГБ)",
+                callback_data="get_trial",
+            )
+        ])
+
+    buttons.extend([
         [InlineKeyboardButton(text="🛡 Купить / Продлить VPN", callback_data="buy_vpn")],
         [
-            InlineKeyboardButton(text="🔑 Мой ключ", callback_data="my_key"),
+            InlineKeyboardButton(text="🔑 Моя подписка", callback_data="my_key"),
             InlineKeyboardButton(text="💳 Пополнить баланс", callback_data="topup"),
         ],
         [
@@ -304,7 +452,8 @@ def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="👥 Рефералы", callback_data="referrals"),
         ],
         [InlineKeyboardButton(text="📖 Инструкция подключения", callback_data="guide")],
-    ]
+    ])
+
     if is_admin(user_id):
         buttons.append([InlineKeyboardButton(text="⚙️ Админ-панель", callback_data="admin_panel")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -367,17 +516,105 @@ async def cmd_start(message: Message, command: CommandObject, state: FSMContext)
     if is_new and ref_id and get_user(ref_id):
         update_balance(ref_id, 30.0)
 
+    if not await check_channel_subscription(message.bot, message.from_user.id):
+        await message.answer(
+            "🐾 <b>Добро пожаловать в Terrier VPN!</b>\n\n"
+            "Для доступа к боту и получения бесплатного пробного периода "
+            "подпишитесь на наш официальный канал:",
+            reply_markup=sub_required_kb(),
+        )
+        return
+
     await send_main_menu(message, message.from_user.id)
 
 
-@router.callback_query(F.data == "main_menu")
-async def cb_main_menu(call: CallbackQuery, state: FSMContext):
+@router.callback_query(F.data == "check_sub")
+async def cb_check_sub(call: CallbackQuery, state: FSMContext):
+    if not await check_channel_subscription(call.bot, call.from_user.id):
+        await call.answer("❌ Вы ещё не подписались на канал @TerrierVpn!", show_alert=True)
+        return
+    await call.answer("✅ Подписка подтверждена!")
     await state.clear()
     await send_main_menu(call.message, call.from_user.id, edit=True)
 
 
+@router.callback_query(F.data == "main_menu")
+async def cb_main_menu(call: CallbackQuery, state: FSMContext):
+    if not await check_channel_subscription(call.bot, call.from_user.id):
+        await call.message.answer(
+            "📢 Для работы с ботом подпишитесь на канал:",
+            reply_markup=sub_required_kb(),
+        )
+        return
+    await state.clear()
+    await send_main_menu(call.message, call.from_user.id, edit=True)
+
+
+# ================= ПРОБНАЯ ПОДПИСКА =================
+@router.callback_query(F.data == "get_trial")
+async def cb_get_trial(call: CallbackQuery):
+    uid = call.from_user.id
+    if not await check_channel_subscription(call.bot, uid):
+        await call.answer("❌ Сначала подпишитесь на канал @TerrierVpn!", show_alert=True)
+        return
+
+    if uid in PROCESSING_USERS:
+        await call.answer("⏳ Запрос уже обрабатывается...", show_alert=False)
+        return
+
+    PROCESSING_USERS.add(uid)
+    try:
+        user = get_user(uid)
+        if user and user.get("trial_used"):
+            await call.answer("❌ Вы уже использовали пробную подписку!", show_alert=True)
+            return
+
+        await call.answer("⏳ Активируем пробный доступ...")
+        ok, res_or_err, vpn_uuid, panel_name = await provision_h1_subscription(
+            user_id=uid,
+            days=TRIAL_DAYS,
+            device_limit=TRIAL_DEVICES,
+            traffic_limit_gb=TRIAL_GB,
+        )
+        if not ok:
+            await call.message.answer(f"❌ {res_or_err}", reply_markup=back_kb("main_menu"))
+            return
+
+        new_end = set_subscription(
+            user_id=uid,
+            days=TRIAL_DAYS,
+            vpn_key=res_or_err,
+            vpn_uuid=vpn_uuid,
+            panel_name=panel_name,
+            mark_trial=True,
+        )
+        dt_str = datetime.fromisoformat(new_end).strftime("%d.%m.%Y %H:%M")
+
+        try:
+            await call.message.delete()
+        except Exception:
+            pass
+
+        await call.message.answer(
+            f"🎁 <b>Пробная подписка активирована!</b>\n\n"
+            f"📱 Лимит устройств: <b>{TRIAL_DEVICES}</b>\n"
+            f"📊 Трафик: <b>{TRIAL_GB} ГБ</b>\n"
+            f"⏳ Действует до: <b>{dt_str}</b>\n\n"
+            f"🔗 <b>Ваша ссылка подписки (нажмите, чтобы скопировать):</b>\n"
+            f"<code>{res_or_err}</code>",
+            reply_markup=back_kb("main_menu"),
+        )
+    finally:
+        PROCESSING_USERS.discard(uid)
+
+
+# ================= ПОКУПКА ПЛАТНЫХ ТАРИФОВ =================
 @router.callback_query(F.data == "buy_vpn")
 async def cb_buy_vpn(call: CallbackQuery):
+    if not await check_channel_subscription(call.bot, call.from_user.id):
+        await call.answer("❌ Сначала подпишитесь на канал @TerrierVpn!", show_alert=True)
+        return
+
     buttons = []
     for key, item in TARIFFS.items():
         buttons.append([
@@ -395,7 +632,7 @@ async def cb_buy_vpn(call: CallbackQuery):
     await call.message.answer(
         "🛡 <b>Выберите тариф подписки Terrier VPN:</b>\n\n"
         "• Безлимитный трафик и высокая скорость\n"
-        "• Протокол VLESS Reality / TLS\n"
+        "• Автоматическое переключение локаций в одной подписке\n"
         "• Работает на iOS, Android, Windows и macOS",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
     )
@@ -403,28 +640,57 @@ async def cb_buy_vpn(call: CallbackQuery):
 
 @router.callback_query(F.data.startswith("tariff_"))
 async def cb_process_buy(call: CallbackQuery):
+    uid = call.from_user.id
+    if uid in PROCESSING_USERS:
+        await call.answer("⏳ Оплата уже обрабатывается...", show_alert=False)
+        return
+
     key = call.data.split("_", 1)[1]
     tariff = TARIFFS.get(key)
     if not tariff:
         return
 
-    user = get_user(call.from_user.id)
-    if not user or user["balance"] < tariff["price"]:
-        await call.answer("❌ Недостаточно средств на балансе! Пополните счет.", show_alert=True)
-        return
+    PROCESSING_USERS.add(uid)
+    try:
+        user = get_user(uid)
+        if not user or user["balance"] < tariff["price"]:
+            await call.answer("❌ Недостаточно средств на балансе! Пополните счет.", show_alert=True)
+            return
 
-    update_balance(call.from_user.id, -tariff["price"])
-    vpn_link, vpn_uuid = await create_vpn_key(call.from_user.id, tariff["days"])
-    new_end = set_subscription(call.from_user.id, tariff["days"], vpn_link, vpn_uuid)
-    dt_str = datetime.fromisoformat(new_end).strftime("%d.%m.%Y %H:%M")
+        await call.answer("⏳ Оформляем подписку...")
+        ok, res_or_err, vpn_uuid, panel_name = await provision_h1_subscription(
+            user_id=uid,
+            days=tariff["days"],
+            device_limit=tariff["devices"],
+            traffic_limit_gb=tariff["gb"],
+        )
+        if not ok:
+            await call.message.edit_text(
+                f"❌ Не удалось выдать подписку:\n{res_or_err}\n\nСредства с баланса не списаны.",
+                reply_markup=back_kb("main_menu"),
+            )
+            return
 
-    await call.message.edit_text(
-        f"✅ <b>Подписка успешно оформлена!</b>\n\n"
-        f"⏳ Действует до: <b>{dt_str}</b>\n\n"
-        f"🔑 <b>Ваш ключ доступа (нажмите, чтобы скопировать):</b>\n"
-        f"<code>{vpn_link}</code>",
-        reply_markup=back_kb("main_menu"),
-    )
+        update_balance(uid, -tariff["price"])
+        new_end = set_subscription(
+            user_id=uid,
+            days=tariff["days"],
+            vpn_key=res_or_err,
+            vpn_uuid=vpn_uuid,
+            panel_name=panel_name,
+        )
+        dt_str = datetime.fromisoformat(new_end).strftime("%d.%m.%Y %H:%M")
+
+        await call.message.edit_text(
+            f"✅ <b>Подписка успешно оформлена!</b>\n\n"
+            f"📱 Устройств: <b>до {tariff['devices']}</b>\n"
+            f"⏳ Действует до: <b>{dt_str}</b>\n\n"
+            f"🔗 <b>Ваша ссылка подписки (нажмите, чтобы скопировать):</b>\n"
+            f"<code>{res_or_err}</code>",
+            reply_markup=back_kb("main_menu"),
+        )
+    finally:
+        PROCESSING_USERS.discard(uid)
 
 
 @router.callback_query(F.data == "my_key")
@@ -437,7 +703,7 @@ async def cb_my_key(call: CallbackQuery):
 
     if not user or not user.get("vpn_key"):
         await call.message.answer(
-            "🔑 У вас пока нет активного ключа.\nОформите подписку в главном меню!",
+            "🔑 У вас пока нет активной подписки.\nВы можете взять пробный период или купить тариф в главном меню!",
             reply_markup=back_kb("main_menu"),
         )
         return
@@ -450,7 +716,7 @@ async def cb_my_key(call: CallbackQuery):
             pass
 
     await call.message.answer(
-        f"🔑 <b>Ваш ключ Terrier VPN:</b>\n\n"
+        f"🔑 <b>Ваша ссылка подписки Terrier VPN:</b>\n\n"
         f"<code>{user['vpn_key']}</code>\n\n"
         f"⏳ Подписка активна до: <b>{dt_str}</b>",
         reply_markup=back_kb("main_menu"),
@@ -526,15 +792,22 @@ async def cb_enter_promo(call: CallbackQuery, state: FSMContext):
 
 @router.message(UserStates.waiting_promo)
 async def msg_activate_promo(message: Message, state: FSMContext):
-    ok, res = activate_promocode(message.from_user.id, message.text or "")
-    await state.clear()
-    if ok:
-        await message.answer(
-            f"✅ Промокод активирован! Начислено <b>{res:.2f} ₽</b>.",
-            reply_markup=back_kb("main_menu"),
-        )
-    else:
-        await message.answer(f"❌ {res}", reply_markup=back_kb("main_menu"))
+    uid = message.from_user.id
+    if uid in PROCESSING_USERS:
+        return
+    PROCESSING_USERS.add(uid)
+    try:
+        ok, res = activate_promocode(uid, message.text or "")
+        await state.clear()
+        if ok:
+            await message.answer(
+                f"✅ Промокод активирован! Начислено <b>{res:.2f} ₽</b>.",
+                reply_markup=back_kb("main_menu"),
+            )
+        else:
+            await message.answer(f"❌ {res}", reply_markup=back_kb("main_menu"))
+    finally:
+        PROCESSING_USERS.discard(uid)
 
 
 @router.callback_query(F.data == "referrals")
@@ -561,12 +834,12 @@ async def cb_guide(call: CallbackQuery):
         pass
     await call.message.answer(
         "📖 <b>Инструкция по подключению:</b>\n\n"
-        "1. Скопируйте свой ключ в разделе <b>«🔑 Мой ключ»</b>.\n"
+        "1. Скопируйте ссылку подписки в разделе <b>«🔑 Моя подписка»</b>.\n"
         "2. Скачайте приложение:\n"
         "   • <b>iOS:</b> V2RayTun или Streisand\n"
         "   • <b>Android:</b> v2rayNG или Hiddify\n"
         "   • <b>Windows / macOS:</b> Hiddify или Nekoray\n"
-        "3. Нажмите <b>«+» → «Импорт из буфера обмена»</b> и включите VPN.",
+        "3. Нажмите <b>«+» → «Импорт из буфера обмена»</b> (подписка добавит все доступные локации) и включите VPN.",
         reply_markup=back_kb("main_menu"),
     )
 
@@ -790,6 +1063,7 @@ async def main():
     init_db()
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
+    dp.callback_query.middleware(AntiDoubleClickMiddleware(cooldown=1.2))
     dp.include_router(router)
 
     await bot.delete_webhook(drop_pending_updates=True)
