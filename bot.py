@@ -22,7 +22,11 @@ from aiogram.types import (
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InlineQuery,
+    InlineQueryResultPhoto,
+    LabeledPrice,
     Message,
+    PreCheckoutQuery,
     URLInputFile,
 )
 from dotenv import load_dotenv
@@ -50,6 +54,7 @@ MENU_IMAGES = {
     "topup": "topup.jpg",
     "promo": "promo.jpg",
     "ref": "ref.jpg",
+    "ref_share": "ref_share.jpg",
 }
 
 REQUIRED_CHANNEL = "@TerrierVpn"
@@ -101,9 +106,16 @@ async def send_screen(
     image_key: str,
     text: str,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
+    fallback_image_key: Optional[str] = None,
 ):
-    filename = MENU_IMAGES.get(image_key, "")
-    if filename:
+    keys_to_try = [image_key]
+    if fallback_image_key:
+        keys_to_try.append(fallback_image_key)
+
+    for key in keys_to_try:
+        filename = MENU_IMAGES.get(key, "")
+        if not filename:
+            continue
         if os.path.exists(filename):
             try:
                 await target_msg.answer_photo(
@@ -645,7 +657,7 @@ async def h1_reset_devices(panel_name: str) -> tuple[bool, str]:
     return False, "Панель не подтвердила сброс устройств."
 
 
-# ================= ПРОВЕРКА ПОДПИСКИ НА КАНАЛ И НАЧИСЛЕНИЕ +1 ДНЯ ЗА РЕФЕРАЛА =================
+# ================= ПРОВЕРКА ПОДПИСКИ НА КАНАЛ И РЕФЕРАЛЬНЫЙ БОНУС =================
 async def check_channel_subscription(bot: Bot, user_id: int) -> bool:
     if is_admin(user_id):
         return True
@@ -658,10 +670,6 @@ async def check_channel_subscription(bot: Bot, user_id: int) -> bool:
 
 
 async def process_referral_signup_reward(bot: Bot, invited_user_id: int):
-    """
-    Выдаёт пригласившему +1 день подписки после того, как приглашённый подписался на @TerrierVpn.
-    Если у пригласившего есть активная подписка — продлевает её на +1 день; иначе создаёт новую на 1 день.
-    """
     user = get_user(invited_user_id)
     if not user or not user.get("referrer_id") or user.get("ref_rewarded"):
         return
@@ -998,7 +1006,7 @@ async def cb_get_trial(call: CallbackQuery):
         PROCESSING_USERS.discard(uid)
 
 
-# ================= ПОКУПКА ПОДПИСКИ (7 ДНЕЙ, 1, 3, 6, 12 МЕСЯЦЕВ + ПОДТВЕРЖДЕНИЕ) =================
+# ================= ПОКУПКА ПОДПИСКИ =================
 @router.callback_query(F.data == "buy_menu")
 async def cb_buy_menu(call: CallbackQuery):
     uid = call.from_user.id
@@ -1061,17 +1069,18 @@ async def cb_buy_confirm(call: CallbackQuery):
         pass
 
     if balance < price:
-        missing = round(price - balance, 2)
+        missing = max(1, int(round(price - balance)))
         await call.message.answer(
             f"⚠️ <b>Недостаточно средств для покупки</b>\n\n"
             f"• Тариф: <b>{tariff['title']}</b>\n"
             f"• Стоимость: <b>{price} ₽</b>\n"
             f"• Ваш баланс: <b>{balance} ₽</b> (не хватает <b>{missing} ₽</b>)\n\n"
-            f"Пополните баланс, чтобы оформить подписку:",
+            f"Пополните баланс через Telegram Stars (1⭐️ = 1₽):",
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [InlineKeyboardButton(text=f"💰 Пополнить баланс (+{missing}₽)", callback_data="topup_menu")],
-                    [InlineKeyboardButton(text="🎟 Ввести промокод", callback_data="promo_enter")],
+                    [InlineKeyboardButton(text=f"⭐️ Пополнить на {missing}⭐️ ({missing}₽)", callback_data=f"stars_pay:{missing}")],
+                    [InlineKeyboardButton(text="🏦 СБП (скоро добавим)", callback_data="sbp_soon")],
+                    [InlineKeyboardButton(text="💰 Другая сумма пополнения", callback_data="topup_menu")],
                     [InlineKeyboardButton(text="↩️ К выбору тарифа", callback_data="buy_menu")],
                 ]
             ),
@@ -1143,7 +1152,6 @@ async def cb_process_buy(call: CallbackQuery):
             traffic_limit_gb=tariff["gb"],
         )
 
-        # Реферальное вознаграждение 15% с оплаты друга
         if user.get("referrer_id"):
             bonus = round(price * 0.15, 2)
             update_balance(user["referrer_id"], bonus)
@@ -1162,6 +1170,127 @@ async def cb_process_buy(call: CallbackQuery):
         )
     finally:
         PROCESSING_USERS.discard(uid)
+
+
+# ================= ПОПОЛНЕНИЕ БАЛАНСА (ТОЛЬКО STARS 1⭐️ = 1₽ И СБП СКОРО) =================
+def topup_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="⭐️ 49 Stars (49₽)", callback_data="stars_pay:49"),
+                InlineKeyboardButton(text="⭐️ 149 Stars (149₽)", callback_data="stars_pay:149"),
+            ],
+            [
+                InlineKeyboardButton(text="⭐️ 399 Stars (399₽)", callback_data="stars_pay:399"),
+                InlineKeyboardButton(text="⭐️ 699 Stars (699₽)", callback_data="stars_pay:699"),
+            ],
+            [InlineKeyboardButton(text="✏️ Ввести свою сумму в Stars", callback_data="stars_custom")],
+            [InlineKeyboardButton(text="🏦 СБП (скоро добавим)", callback_data="sbp_soon")],
+            [InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")],
+        ]
+    )
+
+
+@router.callback_query(F.data == "sbp_soon")
+async def cb_sbp_soon(call: CallbackQuery):
+    await call.answer(
+        "🏦 Пополнение в рублях по СБП скоро добавим! Пока доступно мгновенное пополнение через Telegram Stars (1⭐️ = 1₽).",
+        show_alert=True,
+    )
+
+
+@router.callback_query(F.data == "topup_menu")
+async def cb_topup_menu(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    try:
+        await call.message.delete()
+    except Exception:
+        pass
+    await send_screen(
+        call.message,
+        "topup",
+        "💰 <b>Пополнение баланса Terrier VPN</b>\n\n"
+        "• <b>Telegram Stars:</b> курс <b>1 ⭐️ = 1 ₽</b>, зачисление на баланс мгновенно после оплаты.\n"
+        "• <b>СБП (рубли):</b> скоро добавим прямую оплату по СБП!\n\n"
+        "Выберите сумму или введите свою:",
+        reply_markup=topup_kb(),
+    )
+
+
+@router.callback_query(F.data == "stars_custom")
+async def cb_stars_custom(call: CallbackQuery, state: FSMContext):
+    try:
+        await call.message.delete()
+    except Exception:
+        pass
+    await state.set_state(UserStates.waiting_topup_amount)
+    await call.message.answer(
+        "⭐️ <b>Пополнение баланса через Telegram Stars</b>\n\n"
+        "Введите количество звёзд от <code>1</code> до <code>25000</code> (1⭐️ = 1₽):",
+        reply_markup=back_kb("topup_menu"),
+    )
+
+
+@router.message(UserStates.waiting_topup_amount)
+async def msg_topup_amount(message: Message, state: FSMContext):
+    if not message.text or not message.text.strip().isdigit():
+        await message.answer("⚠️ Введите целое число звёзд (например: 150).")
+        return
+    amount = int(message.text.strip())
+    if amount < 1 or amount > 25000:
+        await message.answer("⚠️ Количество звёзд должно быть от 1 до 25 000.")
+        return
+
+    await state.clear()
+    await _send_stars_invoice(message, message.from_user.id, amount)
+
+
+@router.callback_query(F.data.startswith("stars_pay:"))
+async def cb_stars_pay(call: CallbackQuery):
+    amount = int(call.data.split(":")[1])
+    await call.answer()
+    await _send_stars_invoice(call.message, call.from_user.id, amount)
+
+
+async def _send_stars_invoice(target_msg: Message, user_id: int, stars_amount: int):
+    prices = [LabeledPrice(label=f"Пополнение баланса на {stars_amount}₽", amount=stars_amount)]
+    await target_msg.answer_invoice(
+        title="Пополнение баланса Terrier VPN",
+        description=f"Мгновенное зачисление {stars_amount}₽ на баланс (1⭐️ = 1₽)",
+        payload=f"stars_topup:{user_id}:{stars_amount}",
+        currency="XTR",
+        prices=prices,
+        provider_token="",
+    )
+
+
+@router.pre_checkout_query()
+async def on_pre_checkout_query(pre_checkout_query: PreCheckoutQuery):
+    await pre_checkout_query.answer(ok=True)
+
+
+@router.message(F.successful_payment)
+async def on_successful_payment(message: Message):
+    payment = message.successful_payment
+    payload = payment.invoice_payload or ""
+    if payload.startswith("stars_topup:"):
+        parts = payload.split(":")
+        uid = int(parts[1])
+        rub_amount = int(parts[2])
+        update_balance(uid, rub_amount)
+        user = get_user(uid) or {}
+        await message.answer(
+            f"✅ <b>Оплата прошла успешно!</b>\n\n"
+            f"⭐️ Оплачено: <b>{payment.total_amount} Stars</b>\n"
+            f"💰 Вам зачислено: <b>{rub_amount} рублей</b> на баланс!\n"
+            f"💳 Текущий баланс: <b>{user.get('balance', rub_amount)} ₽</b>",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="🚀 Купить подписку", callback_data="buy_menu")],
+                    [InlineKeyboardButton(text="🏠 В главное меню", callback_data="main_menu")],
+                ]
+            ),
+        )
 
 
 # ================= МОИ ПОДПИСКИ =================
@@ -1273,7 +1402,7 @@ async def cb_sub_view(call: CallbackQuery):
         await call.message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
 
-# ================= ТЕКУЩИЕ УСТРОЙСТВА (МГНОВЕННОЕ ОБНОВЛЕНИЕ ПОСЛЕ УДАЛЕНИЯ) =================
+# ================= ТЕКУЩИЕ УСТРОЙСТВА =================
 def _extract_devices_list(info: Optional[dict]) -> list[tuple[str, str]]:
     if not info:
         return []
@@ -1526,13 +1655,15 @@ async def cb_do_renew(call: CallbackQuery):
 
     price, _ = get_tariff_price(tariff["price"])
     if user["balance"] < price:
-        missing = round(price - user["balance"], 2)
+        missing = max(1, int(round(price - user["balance"])))
         await call.message.edit_text(
             f"⚠️ <b>Недостаточно средств для продления ({price}₽).</b>\n"
             f"Ваш баланс: <b>{user['balance']} ₽</b> (не хватает <b>{missing} ₽</b>).",
             reply_markup=InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [InlineKeyboardButton(text="💰 Пополнить баланс", callback_data="topup_menu")],
+                    [InlineKeyboardButton(text=f"⭐️ Пополнить на {missing}⭐️ ({missing}₽)", callback_data=f"stars_pay:{missing}")],
+                    [InlineKeyboardButton(text="🏦 СБП (скоро добавим)", callback_data="sbp_soon")],
+                    [InlineKeyboardButton(text="💰 Другая сумма", callback_data="topup_menu")],
                     [InlineKeyboardButton(text="↩️ Назад", callback_data=f"sub_view:{sub_id}")],
                 ]
             ),
@@ -1568,46 +1699,7 @@ async def cb_do_renew(call: CallbackQuery):
     await cb_sub_view(call)
 
 
-# ================= ПОПОЛНЕНИЕ, ПРОМОКОДЫ, РЕФЕРАЛЫ, ДОКУМЕНТЫ, О СЕРВИСЕ =================
-@router.callback_query(F.data == "topup_menu")
-async def cb_topup_menu(call: CallbackQuery, state: FSMContext):
-    try:
-        await call.message.delete()
-    except Exception:
-        pass
-    await state.set_state(UserStates.waiting_topup_amount)
-    await send_screen(
-        call.message,
-        "topup",
-        "💰 <b>Пополнение баланса</b>\n\nВведите сумму пополнения в рублях (например: <code>150</code>):",
-        reply_markup=back_kb("main_menu"),
-    )
-
-
-@router.message(UserStates.waiting_topup_amount)
-async def msg_topup_amount(message: Message, state: FSMContext):
-    if not message.text or not message.text.strip().isdigit():
-        await message.answer("⚠️ Введите целое число в рублях (например: 150).")
-        return
-    amount = int(message.text.strip())
-    if amount < 10 or amount > 50000:
-        await message.answer("⚠️ Сумма должна быть от 10₽ до 50 000₽.")
-        return
-
-    await state.clear()
-    await message.answer(
-        f"🧾 <b>Заявка на пополнение: {amount}₽</b>\n\n"
-        f"Ваш ID: <code>{message.from_user.id}</code>\n"
-        f"Перешлите это сообщение в поддержку для зачисления баланса:",
-        reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="💳 Оплатить через поддержку", url=SUPPORT_URL)],
-                [InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")],
-            ]
-        ),
-    )
-
-
+# ================= ПРОМОКОДЫ, РЕФЕРАЛЫ (ref.jpg + ref_share.jpg), ДОКУМЕНТЫ, О СЕРВИСЕ =================
 @router.callback_query(F.data == "promo_enter")
 async def cb_promo_enter(call: CallbackQuery, state: FSMContext):
     try:
@@ -1658,6 +1750,15 @@ async def msg_promo_activate(message: Message, state: FSMContext):
     )
 
 
+def _build_ref_invite_text(ref_link: str) -> str:
+    return (
+        "🐕 <b>Terrier VPN — быстрый и стабильный интернет без ограничений!</b>\n\n"
+        "⚡ Высокая скорость, обход блокировок и подключение в 1 клик.\n"
+        "🎁 По моей ссылке доступен бесплатный пробный период!\n\n"
+        f"👇 <b>Забирай доступ здесь:</b>\n{ref_link}"
+    )
+
+
 @router.callback_query(F.data == "ref_menu")
 async def cb_ref_menu(call: CallbackQuery):
     uid = call.from_user.id
@@ -1675,6 +1776,14 @@ async def cb_ref_menu(call: CallbackQuery):
     except Exception:
         pass
 
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📤 Отправить другу", switch_inline_query=f"invite_{uid}")],
+            [InlineKeyboardButton(text="🖼 Пост с картинкой для пересылки", callback_data="ref_forward_post")],
+            [InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")],
+        ]
+    )
+
     await send_screen(
         call.message,
         "ref",
@@ -1684,8 +1793,55 @@ async def cb_ref_menu(call: CallbackQuery):
         f"• <b>15% на баланс</b> с каждой оплаты приглашённого друга!\n\n"
         f"👤 Всего перешло: <b>{total_refs}</b> (подтвердили подписку: <b>{active_refs}</b>)\n"
         f"🔗 Ваша реферальная ссылка:\n<code>{ref_link}</code>",
-        reply_markup=back_kb("main_menu"),
+        reply_markup=kb,
     )
+
+
+@router.callback_query(F.data == "ref_forward_post")
+async def cb_ref_forward_post(call: CallbackQuery):
+    uid = call.from_user.id
+    me = await call.bot.get_me()
+    ref_link = f"https://t.me/{me.username}?start={uid}"
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🚀 Подключить Terrier VPN", url=ref_link)],
+        ]
+    )
+    await send_screen(
+        call.message,
+        "ref_share",
+        _build_ref_invite_text(ref_link),
+        reply_markup=kb,
+        fallback_image_key="ref",
+    )
+    await call.answer("✅ Перешлите это сообщение другу!")
+
+
+@router.inline_query()
+async def inline_ref_share(query: InlineQuery):
+    uid = query.from_user.id
+    me = await query.bot.get_me()
+    ref_link = f"https://t.me/{me.username}?start={uid}"
+    photo_url = f"{GITHUB_RAW_BASE}/ref_share.jpg"
+    thumb_url = f"{GITHUB_RAW_BASE}/ref.jpg"
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🚀 Подключить Terrier VPN", url=ref_link)],
+        ]
+    )
+
+    result = InlineQueryResultPhoto(
+        id=f"invite_{uid}",
+        photo_url=photo_url,
+        thumbnail_url=thumb_url,
+        title="🐕 Пригласить друга в Terrier VPN",
+        description="Отправить карточку с картинкой и вашей реферальной ссылкой",
+        caption=_build_ref_invite_text(ref_link),
+        reply_markup=kb,
+    )
+    await query.answer([result], cache_time=5, is_personal=True)
 
 
 @router.callback_query(F.data == "docs_menu")
