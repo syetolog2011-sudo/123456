@@ -37,7 +37,6 @@ PANEL_API_KEY = os.getenv(
     "ceb255b0e0ac47adb5dda7823395975d02e68e2296ca4b1aa7060d9692a91230",
 ).strip()
 
-# Прямая ссылка на ветку репозитория GitHub, куда загружаются картинки меню
 GITHUB_RAW_BASE = os.getenv(
     "GITHUB_RAW_BASE",
     "https://raw.githubusercontent.com/syetolog2011-sudo/123456/main",
@@ -57,6 +56,9 @@ REQUIRED_CHANNEL = "@TerrierVpn"
 REQUIRED_CHANNEL_URL = "https://t.me/TerrierVpn"
 SUPPORT_URL = "https://t.me/Terriervpnhelp"
 
+PRIVACY_POLICY_URL = "https://teletype.in/@terriervpnhelp/vU8p96hYkmM"
+TERMS_OF_USE_URL = "https://teletype.in/@terriervpnhelp/bEk_xxQ5_sO"
+
 OWNER_ID = 1991878700
 INITIAL_ADMINS = {OWNER_ID}
 
@@ -67,6 +69,7 @@ TRIAL_GB = 10
 
 # Тарифы при покупке и продлении подписки (0 ГБ = безлимит)
 TARIFFS = {
+    "7d": {"title": "7 дней", "days": 7, "price": 49, "devices": 5, "gb": 0},
     "1m": {"title": "1 месяц", "days": 30, "price": 149, "devices": 5, "gb": 0},
     "3m": {"title": "3 месяца", "days": 90, "price": 399, "devices": 5, "gb": 0},
     "6m": {"title": "6 месяцев", "days": 180, "price": 699, "devices": 5, "gb": 0},
@@ -99,7 +102,6 @@ async def send_screen(
     text: str,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
 ):
-    """Отправляет экран с фото (сначала ищет локально, затем по прямой ссылке с GitHub, при отсутствии — текстом)."""
     filename = MENU_IMAGES.get(image_key, "")
     if filename:
         if os.path.exists(filename):
@@ -151,6 +153,7 @@ def init_db():
                 sub_end TEXT,
                 trial_used INTEGER DEFAULT 0,
                 referrer_id INTEGER,
+                ref_rewarded INTEGER DEFAULT 0,
                 created_at TEXT
             )
             """
@@ -166,6 +169,7 @@ def init_db():
             "sub_end": "TEXT",
             "trial_used": "INTEGER DEFAULT 0",
             "referrer_id": "INTEGER",
+            "ref_rewarded": "INTEGER DEFAULT 0",
             "created_at": "TEXT",
         }
         for col, col_type in migrations.items():
@@ -302,8 +306,8 @@ def ensure_user(user_id: int, username: str = "", full_name: str = "", referrer_
             ref = referrer_id if referrer_id and referrer_id != user_id else None
             conn.execute(
                 """
-                INSERT INTO users (user_id, username, full_name, balance, trial_used, referrer_id, created_at)
-                VALUES (?, ?, ?, 0, 0, ?, ?)
+                INSERT INTO users (user_id, username, full_name, balance, trial_used, referrer_id, ref_rewarded, created_at)
+                VALUES (?, ?, ?, 0, 0, ?, 0, ?)
                 """,
                 (user_id, username or "", full_name or "", ref, datetime.utcnow().isoformat()),
             )
@@ -641,7 +645,7 @@ async def h1_reset_devices(panel_name: str) -> tuple[bool, str]:
     return False, "Панель не подтвердила сброс устройств."
 
 
-# ================= ПРОВЕРКА ПОДПИСКИ НА КАНАЛ И ТЕХРАБОТ =================
+# ================= ПРОВЕРКА ПОДПИСКИ НА КАНАЛ И НАЧИСЛЕНИЕ +1 ДНЯ ЗА РЕФЕРАЛА =================
 async def check_channel_subscription(bot: Bot, user_id: int) -> bool:
     if is_admin(user_id):
         return True
@@ -651,6 +655,83 @@ async def check_channel_subscription(bot: Bot, user_id: int) -> bool:
     except Exception as e:
         logging.warning(f"Ошибка проверки подписки на {REQUIRED_CHANNEL}: {e}")
         return False
+
+
+async def process_referral_signup_reward(bot: Bot, invited_user_id: int):
+    """
+    Выдаёт пригласившему +1 день подписки после того, как приглашённый подписался на @TerrierVpn.
+    Если у пригласившего есть активная подписка — продлевает её на +1 день; иначе создаёт новую на 1 день.
+    """
+    user = get_user(invited_user_id)
+    if not user or not user.get("referrer_id") or user.get("ref_rewarded"):
+        return
+
+    ref_id = user["referrer_id"]
+    if ref_id == invited_user_id:
+        return
+
+    with db_conn() as conn:
+        conn.execute("UPDATE users SET ref_rewarded = 1 WHERE user_id = ?", (invited_user_id,))
+        conn.commit()
+
+    ref_subs = get_user_subscriptions(ref_id)
+    now = datetime.utcnow()
+    active_sub = None
+    for s in ref_subs:
+        try:
+            if datetime.fromisoformat(s["sub_end"]) > now:
+                active_sub = s
+                break
+        except ValueError:
+            pass
+
+    if active_sub:
+        new_end_iso = (datetime.fromisoformat(active_sub["sub_end"]) + timedelta(days=1)).isoformat()
+        ok = await h1_patch_client(
+            active_sub["panel_name"],
+            new_end_iso,
+            active_sub["device_limit"],
+            active_sub["traffic_limit_gb"],
+            add_days=1,
+        )
+        if ok:
+            with db_conn() as conn:
+                conn.execute("UPDATE subscriptions SET sub_end = ? WHERE id = ?", (new_end_iso, active_sub["id"]))
+                conn.commit()
+            try:
+                await bot.send_message(
+                    ref_id,
+                    f"🎉 По вашей реферальной ссылке пришёл новый участник и подписался на канал!\n"
+                    f"⏳ Ваша подписка <b>{active_sub['title']}</b> продлена на <b>+1 день</b>!",
+                )
+            except Exception:
+                pass
+    else:
+        ok, res_or_err, vpn_uuid, panel_name = await h1_create_client(
+            user_id=ref_id,
+            days=1,
+            device_limit=TARIFFS["1m"]["devices"],
+            traffic_limit_gb=TARIFFS["1m"]["gb"],
+        )
+        if ok:
+            save_new_subscription(
+                user_id=ref_id,
+                panel_name=panel_name,
+                vpn_uuid=vpn_uuid,
+                sub_url=res_or_err,
+                days=1,
+                device_limit=TARIFFS["1m"]["devices"],
+                traffic_limit_gb=TARIFFS["1m"]["gb"],
+                custom_title="🎁 Бонус за друга",
+            )
+            try:
+                await bot.send_message(
+                    ref_id,
+                    "🎉 По вашей реферальной ссылке пришёл новый участник и подписался на канал!\n"
+                    "🎁 Вам начислена подписка <b>Terrier VPN на +1 день</b> (доступна в «🔐 Мои подписки»)!",
+                )
+            except Exception:
+                pass
 
 
 def is_maintenance_blocked(user_id: int) -> bool:
@@ -697,15 +778,13 @@ class AdminStates(StatesGroup):
 def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
     user = get_user(user_id)
     trial_enabled = get_setting("trial_enabled", "1") == "1"
-    price_1m, disc = get_tariff_price(TARIFFS["1m"]["price"])
-    buy_label = f"🚀 Купить подписку — от {price_1m}₽" + (f" [-{disc}%]" if disc > 0 else "")
 
     rows = []
     if trial_enabled and user and not user.get("trial_used"):
         rows.append([InlineKeyboardButton(text="🎁 Пробная подписка", callback_data="trial_menu")])
     rows.extend(
         [
-            [InlineKeyboardButton(text=buy_label, callback_data="buy_menu")],
+            [InlineKeyboardButton(text="🚀 Купить подписку", callback_data="buy_menu")],
             [InlineKeyboardButton(text="🔐 Мои подписки", callback_data="my_subs")],
             [
                 InlineKeyboardButton(text="💰 Пополнить", callback_data="topup_menu"),
@@ -713,7 +792,7 @@ def main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
             ],
             [InlineKeyboardButton(text="👥 Пригласить друга", callback_data="ref_menu")],
             [
-                InlineKeyboardButton(text="🆘 Поддержка", url=SUPPORT_URL),
+                InlineKeyboardButton(text="📄 Документы", callback_data="docs_menu"),
                 InlineKeyboardButton(text="ℹ️ О сервисе", callback_data="about_service"),
             ],
         ]
@@ -777,6 +856,7 @@ async def cmd_start(message: Message, state: FSMContext):
         )
         return
 
+    await process_referral_signup_reward(message.bot, message.from_user.id)
     await send_main_menu(message, message.from_user.id, message.from_user.full_name or "Пользователь")
 
 
@@ -784,6 +864,7 @@ async def cmd_start(message: Message, state: FSMContext):
 async def cb_check_sub(call: CallbackQuery):
     if await check_channel_subscription(call.bot, call.from_user.id):
         await call.answer("✅ Подписка подтверждена!")
+        await process_referral_signup_reward(call.bot, call.from_user.id)
         try:
             await call.message.delete()
         except Exception:
@@ -806,7 +887,7 @@ async def cb_main_menu(call: CallbackQuery, state: FSMContext):
     await send_main_menu(call.message, call.from_user.id, call.from_user.full_name or "Пользователь")
 
 
-# ================= ПРОБНАЯ ПОДПИСКА (С ОТДЕЛЬНЫМ ФОТО И ПОДТВЕРЖДЕНИЕМ) =================
+# ================= ПРОБНАЯ ПОДПИСКА =================
 def post_purchase_kb(sub_url: str, sub_id: int) -> InlineKeyboardMarkup:
     rows = []
     if sub_url.startswith("http"):
@@ -917,7 +998,7 @@ async def cb_get_trial(call: CallbackQuery):
         PROCESSING_USERS.discard(uid)
 
 
-# ================= ПОКУПКА ПОДПИСКИ (БЕЗ СКОБОК + ЭКРАН ПОДТВЕРЖДЕНИЯ) =================
+# ================= ПОКУПКА ПОДПИСКИ (7 ДНЕЙ, 1, 3, 6, 12 МЕСЯЦЕВ + ПОДТВЕРЖДЕНИЕ) =================
 @router.callback_query(F.data == "buy_menu")
 async def cb_buy_menu(call: CallbackQuery):
     uid = call.from_user.id
@@ -1062,13 +1143,14 @@ async def cb_process_buy(call: CallbackQuery):
             traffic_limit_gb=tariff["gb"],
         )
 
+        # Реферальное вознаграждение 15% с оплаты друга
         if user.get("referrer_id"):
             bonus = round(price * 0.15, 2)
             update_balance(user["referrer_id"], bonus)
             try:
                 await call.bot.send_message(
                     user["referrer_id"],
-                    f"🎉 Ваш реферал купил подписку! На ваш баланс начислено <b>+{bonus}₽</b>.",
+                    f"🎉 Ваш реферал оплатил подписку! На ваш баланс начислено <b>+{bonus}₽</b> (15%).",
                 )
             except Exception:
                 pass
@@ -1221,7 +1303,6 @@ async def _render_sub_devices_view(message: Message, sub: dict, removed_key: Opt
     dev_limit = (info.get("device_limit") if info else None) or sub["device_limit"]
     devices = _extract_devices_list(info)
 
-    # Мгновенно скрываем только что удалённое устройство из UI, если кэш панели ещё обновляется
     if removed_key is not None:
         devices = [(k, lbl) for (k, lbl) in devices if k != removed_key]
 
@@ -1305,7 +1386,6 @@ async def cb_sub_devs_clear(call: CallbackQuery):
     await call.answer(("✅ " if ok else "⚠️ ") + msg, show_alert=not ok)
     await asyncio.sleep(0.5)
     if ok:
-        # Мгновенно перерисовываем пустой список без ожидания
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton(text="🔄 Обновить список", callback_data=f"sub_devs:{sub_id}")],
@@ -1488,7 +1568,7 @@ async def cb_do_renew(call: CallbackQuery):
     await cb_sub_view(call)
 
 
-# ================= ПОПОЛНЕНИЕ, ПРОМОКОДЫ, РЕФЕРАЛЫ, О СЕРВИСЕ (С ФОТО) =================
+# ================= ПОПОЛНЕНИЕ, ПРОМОКОДЫ, РЕФЕРАЛЫ, ДОКУМЕНТЫ, О СЕРВИСЕ =================
 @router.callback_query(F.data == "topup_menu")
 async def cb_topup_menu(call: CallbackQuery, state: FSMContext):
     try:
@@ -1584,7 +1664,11 @@ async def cb_ref_menu(call: CallbackQuery):
     me = await call.bot.get_me()
     ref_link = f"https://t.me/{me.username}?start={uid}"
     with db_conn() as conn:
-        cnt = conn.execute("SELECT COUNT(*) FROM users WHERE referrer_id = ?", (uid,)).fetchone()[0]
+        total_refs = conn.execute("SELECT COUNT(*) FROM users WHERE referrer_id = ?", (uid,)).fetchone()[0]
+        active_refs = conn.execute(
+            "SELECT COUNT(*) FROM users WHERE referrer_id = ? AND ref_rewarded = 1",
+            (uid,),
+        ).fetchone()[0]
 
     try:
         await call.message.delete()
@@ -1595,10 +1679,31 @@ async def cb_ref_menu(call: CallbackQuery):
         call.message,
         "ref",
         f"👥 <b>Партнёрская программа Terrier VPN</b>\n\n"
-        f"Получайте <b>15%</b> на баланс с каждой покупки приглашённых друзей!\n\n"
-        f"👤 Приглашено: <b>{cnt}</b>\n"
-        f"🔗 Ваша ссылка:\n<code>{ref_link}</code>",
+        f"Приглашайте друзей по своей ссылке и получайте:\n"
+        f"• <b>+1 день подписки</b> сразу после того, как друг подпишется на канал @TerrierVpn;\n"
+        f"• <b>15% на баланс</b> с каждой оплаты приглашённого друга!\n\n"
+        f"👤 Всего перешло: <b>{total_refs}</b> (подтвердили подписку: <b>{active_refs}</b>)\n"
+        f"🔗 Ваша реферальная ссылка:\n<code>{ref_link}</code>",
         reply_markup=back_kb("main_menu"),
+    )
+
+
+@router.callback_query(F.data == "docs_menu")
+async def cb_docs_menu(call: CallbackQuery):
+    try:
+        await call.message.delete()
+    except Exception:
+        pass
+    await call.message.answer(
+        "📄 <b>Документы сервиса Terrier VPN</b>\n\n"
+        "Ознакомьтесь с правовой информацией по кнопкам ниже:",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🔒 Политика конфиденциальности", url=PRIVACY_POLICY_URL)],
+                [InlineKeyboardButton(text="📜 Пользовательское соглашение", url=TERMS_OF_USE_URL)],
+                [InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")],
+            ]
+        ),
     )
 
 
@@ -1610,13 +1715,13 @@ async def cb_about_service(call: CallbackQuery):
         pass
     await call.message.answer(
         "ℹ️ <b>О сервисе Terrier VPN</b>\n\n"
-        "• Современный протокол VLESS Reality\n"
+        "• Современный протокол VLESS Reality для высокой скорости и стабильности\n"
         "• Подключение в 1 клик через Happ, INCY, v2rayN / v2rayNG\n"
-        "• Официальный канал: @TerrierVpn\n"
-        "• Техническая поддержка: @Terriervpnhelp",
+        "• Следите за новостями в нашем канале или задайте вопрос поддержке:",
         reply_markup=InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="🆘 Написать в поддержку", url=SUPPORT_URL)],
+                [InlineKeyboardButton(text="📢 Наш канал", url=REQUIRED_CHANNEL_URL)],
+                [InlineKeyboardButton(text="🆘 Поддержка", url=SUPPORT_URL)],
                 [InlineKeyboardButton(text="↩️ Назад", callback_data="main_menu")],
             ]
         ),
