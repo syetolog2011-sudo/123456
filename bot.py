@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import io
 import json
 import logging
@@ -42,6 +43,7 @@ from aiogram.types import (
     PreCheckoutQuery,
     URLInputFile,
 )
+from aiohttp import web
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -144,7 +146,7 @@ ADD_GB_PACKS = {
     "gb_100": {"label": "+100 ГБ — 129₽", "gb": 100, "price": 129},
 }
 
-DB_DIR = "data"
+DB_DIR = os.getenv("DATA_DIR", "").strip() or "data"
 DB_PATH = os.path.join(DB_DIR, "database.db")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -450,6 +452,12 @@ def upgrade_db(db):
     CREATE INDEX IF NOT EXISTS users_ads ON users(campaign);
     CREATE INDEX IF NOT EXISTS sbp_token ON sbp(order_token);
     """)
+    rp_schema(db)
+    # При рестарте ссылка для счетов без ответа ещё не отправлена. Позднюю оплату учтём как пополнение.
+    db.execute("""UPDATE quotes SET state='open',gateway=NULL WHERE state='invoice' AND EXISTS (
+        SELECT 1 FROM rp_invoices i WHERE i.token=quotes.token AND i.uid=quotes.user_id
+        AND i.method=quotes.gateway AND i.status='creating' AND i.pid IS NULL)""")
+    db.execute("UPDATE rp_invoices SET status='canceled' WHERE status='creating' AND pid IS NULL")
     TARIFFS.update({k: dict(v) for k, v in DEFAULT_TARIFFS.items()})
     for row in db.execute("SELECT * FROM tariffs"):
         TARIFFS[row["code"]] = json.loads(row["params"])
@@ -551,6 +559,7 @@ ALERTS = {
     "error": "Ошибки выдачи и оплаты",
 }
 LABELS = {
+    "rp_return": "Возврат RollyPay",
     "present": "Подарок другу",
     "claimed": "Получен подарок",
     "card": "Карта",
@@ -701,7 +710,7 @@ async def activity(handler, event, data):
             return await event.answer("Откройте личный чат с ботом.")
         prefix = (event.data or "").split(":")[0]
         action = ACTIONS.get(prefix, "Кнопка меню")
-        if is_maintenance_blocked(user.id) and prefix not in ("check_sub", "main_menu", "sbp_check"):
+        if is_maintenance_blocked(user.id) and prefix not in ("check_sub", "main_menu", "sbp_check", "rp"):
             return await event.answer("🛠 Идут технические работы.", show_alert=True)
         if prefix == "pay" and not await check_channel_subscription(event.bot, user.id):
             return await event.answer("Подпишитесь на канал.", show_alert=True)
@@ -1271,15 +1280,462 @@ async def send_main_menu(message: Message, user_id: int, fallback_name: str = "�
     await send_screen(message, "main_menu", text, reply_markup=main_menu_kb(user_id))
 
 
+# RollyPay. Все суммы в таблице счетов хранятся в целых рублях.
+RP_KEY = os.getenv("ROLLYPAY_API_KEY", "").strip()
+RP_SECRET = os.getenv("ROLLYPAY_SIGNING_SECRET", "").strip()
+RP_METHODS = {m.strip().lower() for m in os.getenv("ROLLYPAY_METHODS", "sbp,crypto").split(",")} & set(
+    METHOD_NAMES
+)
+# У текущей кассы карты обслуживаются через СБП. Старые счета читаем с исходным методом.
+if "card" in RP_METHODS:
+    RP_METHODS.discard("card")
+    RP_METHODS.add("sbp")
+RP_TEST = os.getenv("ROLLYPAY_TEST", "1").strip() != "0"
+RP_PATH = "/webhooks/rollypay"
+RP_ENDPOINT = "https://rollypay.io/api/v1/payments"
+RP_ACTIVE = ("creating", "created", "processing")
+RP_REVERSED = ("refunded", "chargeback")
+
+
+def rp_schema(db):
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS rp_invoices (
+            oid TEXT PRIMARY KEY, pid TEXT UNIQUE, uid INTEGER NOT NULL,
+            method TEXT NOT NULL, rub INTEGER NOT NULL CHECK(rub>0), token TEXT,
+            sandbox INTEGER NOT NULL, status TEXT NOT NULL, stamp TEXT NOT NULL,
+            next_poll TEXT NOT NULL, link TEXT, outcome TEXT, needs_review INTEGER DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS rp_queue ON rp_invoices(status,next_poll);
+        CREATE INDEX IF NOT EXISTS rp_quote ON rp_invoices(token,uid);
+        CREATE TABLE IF NOT EXISTS rp_notices (
+            oid TEXT NOT NULL, kind TEXT NOT NULL, sent INTEGER DEFAULT 0,
+            PRIMARY KEY(oid,kind)
+        );
+    """)
+
+
+def rp_ready():
+    return bool(RP_KEY and RP_SECRET)
+
+
 def gateway_methods():
-    if not platega_ready():
-        return []
-    selected = os.getenv("PLATEGA_METHODS", "sbp,card,crypto").lower().replace(" ", "").split(",")
+    # Новые платежи в подключённых методах RollyPay имеют приоритет.
+    legacy = os.getenv("PLATEGA_METHODS", "" if RP_KEY or RP_SECRET else "sbp,card,crypto")
+    selected = {v.strip().lower() for v in legacy.split(",")} if platega_ready() else set()
+    if RP_KEY or RP_SECRET:
+        selected -= RP_METHODS
+    if rp_ready():
+        selected |= RP_METHODS
+        if "sbp" in RP_METHODS:
+            selected.discard("card")
     return [k for k in METHOD_NAMES if k in selected]
 
 
 def enabled_methods():
-    return [k for k in METHOD_NAMES if k in gateway_methods() or https_url(PAY_METHODS_INFO[k]["url"])]
+    return [
+        k
+        for k in METHOD_NAMES
+        if checkout_method(k) == k
+        and (
+            k in gateway_methods()
+            or (https_url(PAY_METHODS_INFO[k]["url"]) and not ((RP_KEY or RP_SECRET) and k in RP_METHODS))
+        )
+    ]
+
+
+def checkout_method(method):
+    if method == "card" and rp_ready() and "sbp" in RP_METHODS:
+        return "sbp"
+    return method
+
+
+def checkout_label(method):
+    if method == "sbp" and "card" not in enabled_methods():
+        return "💳 Банковская карта / СБП"
+    return METHOD_NAMES[method]
+
+
+def payment_buttons(token=None):
+    rows = []
+    for m in enabled_methods():
+        target = ("via:" + m + ":" + token) if token else "topup_method:" + m
+        name = checkout_label(m) + (" · вручную" if m not in gateway_methods() else "")
+        rows.append(btn(name, target))
+    return rows
+
+
+@router.callback_query(F.data.startswith("card_help:"))
+async def card_help(call: CallbackQuery, state: FSMContext):
+    """Старые сообщения с кнопкой карты теперь ведут в тот же сценарий СБП."""
+    token = call.data.split(":", 1)[1]
+    if token == "topup":
+        return await cb_topup_method(call.model_copy(update={"data": "topup_method:sbp"}), state)
+    return await direct_invoice(call.model_copy(update={"data": "via:sbp:" + token}))
+
+
+class RollyError(Exception):
+    pass
+
+
+async def rp_api(method, pid=None, body=None):
+    if not RP_KEY:
+        raise RollyError("config")
+    url = RP_ENDPOINT if pid is None else RP_ENDPOINT + "/" + quote(pid, safe="")
+    headers = {"X-API-Key": RP_KEY, "X-Nonce": str(uuid.uuid4()), "Accept": "application/json"}
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+        async with session.request(method, url, json=body, headers=headers, allow_redirects=False) as response:
+            if response.status not in (200, 201):
+                raise RollyError(str(response.status))
+            obj = await response.json(content_type=None, loads=lambda s: json.loads(s, parse_float=Decimal))
+            if not isinstance(obj, dict):
+                raise RollyError("bad response")
+            return obj
+
+
+def rp_matches(row, data, callback=False):
+    if not row or data.get("order_id") != row["oid"]:
+        return False
+    pid = data.get("payment_id")
+    if (
+        not isinstance(pid, str)
+        or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", pid)
+        or (row["pid"] and pid != row["pid"])
+    ):
+        return False
+    try:
+        amount = Decimal(str(data.get("amount")))
+        if not amount.is_finite() or amount != row["rub"]:
+            return False
+    except (InvalidOperation, ValueError, TypeError):
+        return False
+    if data.get("currency" if callback else "payment_currency") != "RUB":
+        return False
+    test = data.get("test", False)
+    if type(test) is not bool or test != bool(row["sandbox"]):
+        return False
+    if (str(data.get("environment", "")).lower() == "sandbox") and not test:
+        return False
+    return True
+
+
+def rp_notice(db, oid, event):
+    db.execute("INSERT OR IGNORE INTO rp_notices(oid,kind) VALUES(?,?)", (oid, event))
+
+
+def rp_apply(oid, data, callback=False):
+    """Единый путь для вебхука, кнопки и фоновой сверки. В транзакции нет сетевых вызовов."""
+    status = data.get("status")
+    if status not in (*RP_ACTIVE[1:], "expired", "canceled", "paid", *RP_REVERSED):
+        return "invalid"
+    with db_conn() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT * FROM rp_invoices WHERE oid=?", (oid,)).fetchone()
+        if not rp_matches(row, data, callback):
+            return "invalid"
+        old = row["status"]
+        if old in RP_REVERSED or (old == "paid" and status not in RP_REVERSED):
+            return old
+        if old in ("expired", "canceled") and status in RP_ACTIVE:
+            return old
+        if old == "processing" and status == "created":
+            return old
+        uid, amount, pid, token = row["uid"], row["rub"], data["payment_id"], row["token"]
+        if db.execute("SELECT 1 FROM rp_invoices WHERE pid=? AND oid!=?", (pid, oid)).fetchone():
+            return "invalid"
+        outcome = row["outcome"]
+        review = 0
+        if status == "paid":
+            if row["sandbox"]:
+                outcome = "test"
+            else:
+                # После истечения или отмены старый счёт не должен автоматически оплатить новый заказ.
+                valid_order = (
+                    token
+                    and old not in ("expired", "canceled")
+                    and db.execute(
+                        "SELECT 1 FROM quotes WHERE token=? AND user_id=? AND gateway=? AND price=? AND state='invoice'",
+                        (token, uid, row["method"], amount),
+                    ).fetchone()
+                )
+                if not credit_payment(
+                    db, uid, amount, row["method"], "rolly:" + pid, token if valid_order else None
+                ):
+                    raise RuntimeError("Нарушена привязка платежа к заказу")
+                outcome = "order" if valid_order else "balance"
+            rp_notice(db, oid, outcome)
+        elif status in RP_REVERSED:
+            if old == "paid" and not row["sandbox"]:
+                current = db.execute("SELECT balance FROM users WHERE user_id=?", (uid,)).fetchone()
+                if outcome == "balance" and current and current[0] >= amount:
+                    post(db, uid, -amount, "rp_return", receipt="rolly-return:" + pid)
+                    outcome = "reversed"
+                elif (
+                    outcome == "order"
+                    and db.execute(
+                        "UPDATE quotes SET state='failed' WHERE token=? AND state='funded'", (token,)
+                    ).rowcount
+                ):
+                    log_op(db, uid, -amount * 100, "rp_return", receipt="rolly-return:" + pid)
+                    outcome = "reversed"
+                else:
+                    # Уже выданная услуга или потраченные деньги требуют сверки владельцем.
+                    outcome = "review"
+                    review = 1
+                rp_notice(db, oid, outcome)
+        elif status in ("expired", "canceled") and old in RP_ACTIVE and token:
+            db.execute(
+                "UPDATE quotes SET state='open',gateway=NULL WHERE token=? AND user_id=? AND state='invoice' AND gateway=?",
+                (token, uid, row["method"]),
+            )
+        if status == "processing" and data.get("event_type") == "payment.underpaid":
+            rp_notice(db, oid, "partial")
+        delay = 20 if parse_date(row["stamp"]) > utcnow() - timedelta(hours=1) else 300
+        db.execute(
+            """UPDATE rp_invoices SET pid=?,status=?,outcome=?,needs_review=?,next_poll=?,
+                   link=CASE WHEN ? IN ('created','processing') THEN link ELSE NULL END WHERE oid=?""",
+            (pid, status, outcome, review, (utcnow() + timedelta(seconds=delay)).isoformat(), status, oid),
+        )
+        return status
+
+
+async def rp_webhook(request):
+    raw = await request.read()
+    ts = request.headers.get("X-Timestamp", "")
+    sig = request.headers.get("X-Signature", "")
+    if not RP_SECRET or not re.fullmatch(r"[0-9]{10,11}", ts) or abs(time.time() - int(ts)) > 300:
+        return web.Response(status=403)
+    expected = hmac.new(RP_SECRET.encode(), ts.encode() + b"." + raw, "sha256").hexdigest()
+    if not re.fullmatch("[0-9a-fA-F]{64}", sig) or not hmac.compare_digest(expected, sig.lower()):
+        return web.Response(status=403)
+    try:
+        obj = json.loads(raw, parse_float=Decimal)
+    except (ValueError, UnicodeDecodeError):
+        return web.Response(status=400)
+    if not isinstance(obj, dict):
+        return web.Response(status=400)
+    event = obj.get("event_type")
+    statuses = {
+        "payment." + s: s
+        for s in ("created", "paid", "expired", "canceled", "refunded", "chargeback", "processing")
+    }
+    statuses.update({"payment.underpaid": "processing", "refund_request.completed": "refunded"})
+    if not isinstance(event, str) or event not in statuses:
+        return web.Response(status=204)
+    if (
+        type(obj.get("test")) is not bool
+        or obj.get("status") != statuses[event]
+        or (request.headers.get("X-Test-Mode", "").lower() == "true" and obj.get("test") is not True)
+    ):
+        return web.Response(status=400)
+    oid = obj.get("order_id")
+    if not isinstance(oid, str) or not re.fullmatch(r"tv_[a-f0-9]{32}", oid):
+        return web.Response(status=204)
+    if not one("SELECT 1 FROM rp_invoices WHERE oid=?", (oid,)):
+        return web.Response(status=404)
+    result = rp_apply(oid, obj, callback=True)
+    if result == "invalid":
+        logging.warning("RollyPay: не совпадают данные по %s", oid)
+        return web.Response(status=400)
+    if obj.get("test"):
+        logging.info("RollyPay sandbox webhook OK · %s · %s", oid, result)
+    return web.Response(text="OK")
+
+
+async def rp_health(request):
+    return web.Response(text="ok")
+
+
+def rp_app():
+    app = web.Application(client_max_size=128 * 1024)
+    app.router.add_post(RP_PATH, rp_webhook)
+    app.router.add_get("/healthz", rp_health)
+    return app
+
+
+async def rp_start():
+    if RP_KEY and RP_SECRET and RP_TEST:
+        logging.warning("RollyPay работает в тестовом режиме. Баланс не пополняется.")
+    if not RP_SECRET:
+        if RP_KEY:
+            logging.warning("Нет ROLLYPAY_SIGNING_SECRET. Создание счетов RollyPay отключено.")
+        return None
+    port = int(os.getenv("ROLLYPAY_PORT") or os.getenv("PORT") or "8080")
+    runner = web.AppRunner(rp_app(), access_log=None)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "0.0.0.0", port).start()
+    except Exception:
+        await runner.cleanup()
+        raise
+    logging.info("RollyPay: порт %d, путь %s", port, RP_PATH)
+    return runner
+
+
+async def rp_show(message, row):
+    if not row["link"]:
+        return await message.answer("Счёт уже обрабатывается. Проверьте историю платежей.")
+    extra = "Покупка оформится автоматически." if row["token"] else "Оплата поступит на ваш баланс в боте."
+    if row["method"] == "sbp":
+        extra = "Оплата через СБП в приложении банка. Вводить номер карты не нужно.\n" + extra
+    if row["sandbox"]:
+        extra = "ТЕСТ. Деньги и подписка не начисляются."
+    await message.answer(
+        f"🧾 <b>{'Покупка' if row['token'] else 'Пополнение'} · {row['rub']} ₽</b>\n{extra}",
+        reply_markup=keyboard(
+            [
+                [InlineKeyboardButton(text=METHOD_NAMES[row["method"]] + f" · {row['rub']} ₽", url=row["link"])],
+                [btn("Проверить оплату", "rp:" + row["oid"])],
+                [btn("↩️ В меню", "main_menu")],
+            ]
+        ),
+    )
+
+
+async def rp_create(message, uid, amount, method, token=None):
+    if not rp_ready() or method not in RP_METHODS or (RP_TEST and (uid != OWNER_ID or token)):
+        if token:
+            reset_checkout(token)
+        return await message.answer("Касса в тестовом режиме. Владелец может проверить её через «Пополнить».")
+    oid = "tv_" + uuid.uuid4().hex
+    now = utcnow()
+    body = {
+        "amount": f"{amount:.2f}",
+        "order_id": oid,
+        "payment_currency": "RUB",
+        "payment_method": method,
+        "description": "Terrier VPN · " + ("подписка" if token else "пополнение баланса"),
+    }
+    if RP_TEST:
+        body["test"] = True
+    change(
+        """INSERT INTO rp_invoices(oid,uid,method,rub,token,sandbox,status,stamp,next_poll)
+              VALUES(?,?,?,?,?,?,'creating',?,?)""",
+        (
+            oid,
+            uid,
+            method,
+            amount,
+            token,
+            int(RP_TEST),
+            now.isoformat(),
+            (now + timedelta(seconds=15)).isoformat(),
+        ),
+    )
+    try:
+        data = await rp_api("POST", body=body)
+        row = one("SELECT * FROM rp_invoices WHERE oid=?", (oid,))
+        if not rp_matches(row, data) or not isinstance(data.get("pay_url"), str) or not https_url(data["pay_url"]):
+            raise RollyError("unexpected invoice")
+        if rp_apply(oid, data) == "invalid":
+            raise RollyError("invalid invoice")
+        change(
+            "UPDATE rp_invoices SET link=? WHERE oid=? AND status IN ('created','processing')",
+            (data["pay_url"], oid),
+        )
+    except (RollyError, aiohttp.ClientError, asyncio.TimeoutError, TypeError, ValueError, sqlite3.Error) as exc:
+        logging.warning("RollyPay: создание %s · %s", oid, type(exc).__name__)
+        if change("UPDATE rp_invoices SET status='canceled' WHERE oid=? AND status='creating'", (oid,)) and token:
+            reset_checkout(token)
+        await alert(
+            message.bot,
+            "error",
+            uid,
+            f"Не удалось получить счёт RollyPay · {oid} · {str(exc) if isinstance(exc, RollyError) else type(exc).__name__}",
+        )
+        return await message.answer(
+            "Не удалось получить ссылку. Проверьте статус перед повторной оплатой.",
+            reply_markup=back_kb("main_menu"),
+        )
+    await rp_show(message, one("SELECT * FROM rp_invoices WHERE oid=?", (oid,)))
+
+
+async def rp_refresh(oid, uid=None):
+    row = one("SELECT * FROM rp_invoices WHERE oid=?", (oid,))
+    if not row or (uid is not None and row["uid"] != uid):
+        return "unknown"
+    if row["status"] in RP_REVERSED or (row["status"] == "paid" and uid is None) or not row["pid"]:
+        return row["status"]
+    change("UPDATE rp_invoices SET next_poll=? WHERE oid=?", ((utcnow() + timedelta(seconds=60)).isoformat(), oid))
+    try:
+        data = await rp_api("GET", pid=row["pid"])
+        result = rp_apply(oid, data)
+        if result == "invalid":
+            logging.warning("RollyPay: не совпадают данные при сверке %s", oid)
+        return result
+    except (RollyError, aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        return row["status"] if row["status"] == "paid" else "retry"
+
+
+@router.callback_query(F.data.startswith("rp:"))
+async def rp_check(call: CallbackQuery):
+    await call.answer()
+    oid = call.data[3:]
+    uid = call.from_user.id
+    status = await rp_refresh(oid, uid)
+    text = {
+        "created": "Ожидаем оплату.",
+        "processing": "Платёж в обработке.",
+        "expired": "Срок счёта истёк.",
+        "canceled": "Счёт отменён.",
+        "retry": "Нет ответа от кассы. Проверка повторится.",
+        "chargeback": "Платёж отозван. /paysupport",
+        "refunded": "Оформлен возврат. /paysupport",
+    }.get(status, "Платёж не подтверждён. /paysupport")
+    if status == "paid":
+        row = one("SELECT * FROM rp_invoices WHERE oid=? AND uid=?", (oid, uid))
+        text = {
+            "balance": f"✅ Зачислено {row['rub']} ₽. Баланс {get_user(uid)['balance']:.2f} ₽.",
+            "order": "✅ Платёж подтверждён. Проверьте подписки или подарки.",
+            "test": "Тест подтверждён. Баланс не изменён.",
+        }.get(row["outcome"], "Платёж получен.")
+        if row["outcome"] == "order":
+            q = one("SELECT state FROM quotes WHERE token=? AND user_id=?", (row["token"], uid))
+            if q and q[0] in ("reserved", "funded"):
+                text = "Оплата получена. Заказ в обработке, повторно платить не нужно."
+    await call.message.answer(text)
+
+
+async def rp_notify(bot):
+    for row in many("""SELECT n.kind,i.* FROM rp_notices n JOIN rp_invoices i USING(oid)
+                          WHERE n.sent=0 ORDER BY n.rowid LIMIT 20"""):
+        uid, oid, kind = row["uid"], row["oid"], row["kind"]
+        if kind == "balance" and row["status"] == "paid":
+            await payment_notice(bot, uid, row["rub"], "RollyPay")
+        elif kind == "order" and row["status"] == "paid":
+            await finish_external(bot, uid, row["token"])
+        elif kind == "test":
+            await tell(bot, uid, "✅ Тестовый платёж RollyPay принят. Баланс не менялся.")
+        elif kind == "partial" and row["status"] == "processing":
+            await tell(bot, uid, "Получена часть суммы. Откройте прежний счёт, чтобы проверить остаток к оплате.")
+        elif kind in ("review", "reversed"):
+            await alert(
+                bot,
+                "error",
+                uid,
+                f"Возврат RollyPay · {oid} · {row['rub']} ₽. "
+                + ("Требуется ручная сверка." if kind == "review" else "Сумма учтена."),
+            )
+            await tell(bot, uid, "Касса сообщила о возврате или отзыве оплаты. /paysupport")
+        change("UPDATE rp_notices SET sent=1 WHERE oid=? AND kind=?", (oid, kind))
+
+
+async def rp_loop(bot):
+    while True:
+        try:
+            await rp_notify(bot)
+            if RP_KEY:
+                due = many(
+                    """SELECT oid FROM rp_invoices WHERE status IN ('created','processing') AND pid IS NOT NULL
+                      AND next_poll<=? ORDER BY next_poll LIMIT 10""",
+                    (utcnow().isoformat(),),
+                )
+                for row in due:
+                    await rp_refresh(row[0])
+                    await rp_notify(bot)
+                    await asyncio.sleep(0.2)
+        except Exception as exc:
+            logging.warning("RollyPay: сбой фоновой сверки · %s", type(exc).__name__)
+        await asyncio.sleep(3)
 
 
 def method_matches(name, method):
@@ -1330,6 +1786,7 @@ async def invoice_screen(message, tid, url, amount, method, token):
 @router.callback_query(F.data.startswith("via:"))
 async def direct_invoice(call: CallbackQuery):
     _, method, token = call.data.split(":")
+    method = checkout_method(method)
     uid = call.from_user.id
     if method not in ["stars", *enabled_methods()]:
         return await call.answer("Метод недоступен", show_alert=True)
@@ -1337,6 +1794,13 @@ async def direct_invoice(call: CallbackQuery):
         return await call.answer("Сначала подпишитесь на канал.", show_alert=True)
     q = open_quote(uid, token)
     if not q:
+        pending = one(
+            "SELECT * FROM rp_invoices WHERE token=? AND uid=? AND status IN ('created','processing')",
+            (token, uid),
+        )
+        if pending:
+            await call.answer()
+            return await rp_show(call.message, pending)
         prev = one("SELECT * FROM sbp WHERE order_token=? AND user_id=? AND status='PENDING'", (token, uid))
         if prev:
             await call.answer()
@@ -1430,8 +1894,14 @@ async def finish_external(bot, uid, token):
     PROCESSING_USERS.add(uid)
     try:
         if blocked(uid) or (q["sub_id"] and not owned(uid, q["sub_id"])):
-            release_order(q)
-            return await tell(bot, uid, "Заказ недоступен. Деньги зачислены на баланс. /paysupport")
+            released = release_order(q)
+            return await tell(
+                bot,
+                uid,
+                "Заказ недоступен. Деньги зачислены на баланс. /paysupport"
+                if released
+                else "Оплата отозвана или уже обработана. /paysupport",
+            )
         await run_order(bot, dict(q))
     finally:
         PROCESSING_USERS.discard(uid)
@@ -1525,6 +1995,8 @@ async def platega(method, path, body=None):
 
 async def create_sbp(message, amount, method="sbp", token=None, buyer=None):
     uid = buyer or message.from_user.id
+    if rp_ready() and method in RP_METHODS:
+        return await rp_create(message, uid, amount, method, token)
     payload = uuid.uuid4().hex
     try:
         back = "https://t.me/" + (await message.bot.get_me()).username
@@ -1915,10 +2387,7 @@ async def checkout(call: CallbackQuery):
     rows = [[btn(f"💰 С баланса · {get_user(uid)['balance']:.2f} ₽", "pay:" + token)]]
     if q["price"] <= 25000:
         rows.append([btn(f"⭐ Telegram Stars · {q['price']}", "via:stars:" + token)])
-    for m in enabled_methods():
-        rows.append(
-            [btn(METHOD_NAMES[m] + (" · вручную" if m not in gateway_methods() else ""), f"via:{m}:{token}")]
-        )
+    rows.extend([[button] for button in payment_buttons(token)])
     rows.append([btn("↩️ Назад", f"sub_renew:{q['sub_id']}" if q["kind"] == "renew" else "plans:" + q["kind"])])
     title = {"renew": "Продление", "buy": "Подписка себе", "present": "Подарок другу"}[q["kind"]]
     await screen(
@@ -2035,7 +2504,21 @@ def release_order(q):
         if db.execute(
             "UPDATE quotes SET state='failed' WHERE token=? AND state='reserved'", (q["token"],)
         ).rowcount:
-            db.execute("UPDATE users SET balance=ROUND(balance+?,2) WHERE user_id=?", (q["price"], q["user_id"]))
+            reversed_payment = db.execute(
+                "SELECT 1 FROM rp_invoices WHERE token=? AND outcome='review' AND status IN ('refunded','chargeback')",
+                (q["token"],),
+            ).fetchone()
+            if not reversed_payment:
+                db.execute(
+                    "UPDATE users SET balance=ROUND(balance+?,2) WHERE user_id=?", (q["price"], q["user_id"])
+                )
+                db.execute(
+                    "UPDATE rp_invoices SET outcome='balance' WHERE token=? AND status='paid' AND outcome='order'",
+                    (q["token"],),
+                )
+            else:
+                return False
+            return True
 
 
 async def fulfill(q):
@@ -2108,13 +2591,15 @@ async def run_order(bot, q, call=None):
         await tell(bot, uid, "Заказ на проверке, повторно не оплачивайте. /paysupport")
         return False
     if not result:
-        release_order(q)
+        released = release_order(q)
         incident(uid, "Отказ при оформлении")
         await alert(bot, "error", uid, f"Заказ <code>{token}</code> не подтверждён. Резерв снят.")
         await tell(
             bot,
             uid,
-            "❌ Не удалось завершить заказ. Деньги возвращены на баланс.",
+            "❌ Не удалось завершить заказ. Деньги возвращены на баланс."
+            if released
+            else "Платёж отозван или уже обработан. /paysupport",
             reply_markup=back_kb("main_menu"),
         )
         return False
@@ -2287,10 +2772,14 @@ PAY_METHODS_INFO = {
 
 
 def topup_methods_kb():
-    buttons = [btn(METHOD_NAMES[m], "topup_method:" + m) for m in enabled_methods()]
+    buttons = payment_buttons()
     buttons.append(btn("⭐ Telegram Stars", "topup_method:stars"))
+    rows = []
+    if buttons[0].callback_data == "topup_method:sbp" and "card" not in enabled_methods():
+        rows.append([buttons.pop(0)])
     return keyboard(
-        [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
+        rows
+        + [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
         + [[btn("📜 История платежей", "mine:0")], [btn("↩️ Назад", "main_menu")]]
     )
 
@@ -2312,7 +2801,8 @@ async def cb_topup_menu(call: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("topup_method:"))
 async def cb_topup_method(call: CallbackQuery, state: FSMContext):
-    method = call.data.split(":", 1)[1]
+    method = checkout_method(call.data.split(":", 1)[1])
+    await call.answer()
     try:
         await call.message.delete()
     except Exception:
@@ -2338,7 +2828,7 @@ async def cb_topup_method(call: CallbackQuery, state: FSMContext):
         await state.set_state(UserStates.waiting_fiat_amount)
         await state.update_data(pay_method=method)
         await call.message.answer(
-            f"<b>{METHOD_NAMES[method]}</b>\nВведите сумму пополнения в рублях (от 3 ₽):",
+            f"<b>{checkout_label(method)}</b>\nВведите сумму пополнения в рублях (от 3 ₽):",
             reply_markup=back_kb("topup_menu"),
         )
         return
@@ -2381,7 +2871,7 @@ async def msg_stars_amount(message: Message, state: FSMContext):
 
 @router.message(UserStates.waiting_fiat_amount, F.text)
 async def msg_fiat_amount(message: Message, state: FSMContext):
-    if not message.text or not message.text.strip().isdecimal():
+    if not message.text or len(message.text.strip()) > 6 or not message.text.strip().isdecimal():
         await message.answer("⚠️ Введите целую сумму в рублях (минимум 3₽).")
         return
     amount = int(message.text.strip())
@@ -2390,7 +2880,7 @@ async def msg_fiat_amount(message: Message, state: FSMContext):
         return
 
     data = await state.get_data()
-    method = data.get("pay_method", "sbp")
+    method = checkout_method(data.get("pay_method", "sbp"))
     info = PAY_METHODS_INFO.get(method, PAY_METHODS_INFO["sbp"])
     await state.clear()
 
@@ -3643,7 +4133,8 @@ async def admin_extra(call: CallbackQuery, state: FSMContext):
         )
     if key == "health":
         pending = one(
-            "SELECT COUNT(*) FROM sbp WHERE status='PENDING' AND stamp<?",
+            """SELECT (SELECT COUNT(*) FROM sbp WHERE status='PENDING' AND stamp<?1)
+            + (SELECT COUNT(*) FROM rp_invoices WHERE sandbox=0 AND status IN ('creating','created','processing') AND stamp<?1)""",
             ((utcnow() - timedelta(minutes=30)).isoformat(),),
         )[0]
         reserved = one("SELECT COUNT(*) FROM quotes WHERE state IN ('funded','reserved')")[0]
@@ -3827,7 +4318,8 @@ async def maintenance_loop(bot):
                     ((now - timedelta(days=30)).isoformat(),),
                 )
                 for r in many(
-                    "SELECT id,user_id FROM sbp WHERE status='PENDING' AND stamp<? LIMIT 100",
+                    """SELECT id,user_id FROM sbp WHERE status='PENDING' AND stamp<?1 UNION ALL
+                    SELECT oid,uid FROM rp_invoices WHERE sandbox=0 AND status IN ('creating','created','processing') AND stamp<?1 LIMIT 100""",
                     ((now - timedelta(minutes=30)).isoformat(),),
                 ):
                     if change(
@@ -3961,14 +4453,19 @@ async def finance(call: CallbackQuery):
             sbp = totals.get("sbp", (0, 0))[1]
             lines.append(
                 f"\n<b>{label}</b>\nПополнения: {sbp:.2f} ₽ СБП · {other:.2f} ₽ карты и крипта · {stars:.0f} ⭐\n"
+                f"Возвраты RollyPay: {-totals.get('rp_return', (0, 0))[1]:.2f} ₽\n"
                 f"Покупок: {n} · списано {-sales:.2f} ₽ · средний чек {(-sales / n if n else 0):.2f} ₽"
             )
         reserved = db.execute(
             "SELECT COUNT(*), COALESCE(SUM(price),0) FROM quotes WHERE state='reserved'"
         ).fetchone()
         pending = db.execute("SELECT COUNT(*) FROM sbp WHERE status='PENDING'").fetchone()[0]
+        pending += db.execute(
+            "SELECT COUNT(*) FROM rp_invoices WHERE sandbox=0 AND status IN ('creating','created','processing')"
+        ).fetchone()[0]
+        review = db.execute("SELECT COUNT(*) FROM rp_invoices WHERE needs_review=1").fetchone()[0]
     lines.append(
-        f"\nОжидают оплаты Platega: {pending} · резервы: {reserved[0]} на {reserved[1]} ₽"
+        f"\nОжидают оплаты: {pending} · RollyPay на сверке: {review} · резервы: {reserved[0]} на {reserved[1]} ₽"
         "\n<i>Списания с баланса включают бонусы. Пополнения показаны до комиссий и возвратов.</i>"
     )
     await call.message.edit_text("\n".join(lines), reply_markup=back_kb("admin_menu"))
@@ -5205,11 +5702,20 @@ async def main():
         raise RuntimeError("Не задана переменная окружения BOT_TOKEN!")
     if not PANEL_API_KEY:
         raise RuntimeError("Укажите новый PANEL_API_KEY в переменных окружения хостинга.")
+    old_path = os.path.join("data", "database.db")
+    if (
+        os.path.isfile(old_path)
+        and not os.path.isfile(DB_PATH)
+        and os.path.realpath(old_path) != os.path.realpath(DB_PATH)
+    ):
+        raise RuntimeError(
+            "Найдена старая data/database.db. Укажите DATA_DIR с действующей базой или перенесите её перед запуском."
+        )
     if os.path.isfile(DB_PATH):
         with db_conn() as db:
             cols = {r[1] for r in db.execute("PRAGMA table_info(users)")}
-            backup_path = DB_PATH + ".before_terrier_v2"
-            if cols and "banned" not in cols and not os.path.exists(backup_path):
+            backup_path = DB_PATH + ".before_rollypay"
+            if cols and not os.path.exists(backup_path):
                 backup = sqlite3.connect(backup_path + ".tmp")
                 try:
                     db.backup(backup)
@@ -5221,9 +5727,10 @@ async def main():
     dp = Dispatcher(storage=MemoryStorage(), events_isolation=SimpleEventIsolation())
     dp.include_router(router)
     await bot.delete_webhook(drop_pending_updates=False)
+    runner = await rp_start()
     workers = [
         asyncio.create_task(job(bot))
-        for job in (notifications_loop, sbp_loop, report_loop, renewal_loop, maintenance_loop)
+        for job in (notifications_loop, sbp_loop, rp_loop, report_loop, renewal_loop, maintenance_loop)
     ]
     logging.info("Terrier VPN Bot запущен.")
     try:
@@ -5232,6 +5739,8 @@ async def main():
         for worker in workers:
             worker.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
+        if runner:
+            await runner.cleanup()
 
 
 if __name__ == "__main__":
