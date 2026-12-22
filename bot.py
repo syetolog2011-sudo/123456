@@ -2206,10 +2206,17 @@ async def cb_main_menu(call: CallbackQuery, state: FSMContext):
 
 
 # ================= ПРОБНАЯ ПОДПИСКА =================
+def subscription_page_url(link: str) -> str:
+    # Передаём персональную ссылку во фрагменте URL, не в HTTP-параметрах.
+    if not https_url(link):
+        return link
+    return "https://terriervpn.aclclouds.online/#sub=" + quote(link, safe="")
+
+
 def post_purchase_kb(sub_url: str, sub_id: int) -> InlineKeyboardMarkup:
     rows = []
     if sub_url.startswith("http"):
-        rows.append([InlineKeyboardButton(text="🔗 Подключиться", url=sub_url)])
+        rows.append([InlineKeyboardButton(text="🔗 Подключиться", url=subscription_page_url(sub_url))])
     rows.append([InlineKeyboardButton(text="🔐 Открыть подписку", callback_data=f"sub_view:{sub_id}")])
     rows.append([InlineKeyboardButton(text="В меню", callback_data="main_menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -3003,7 +3010,7 @@ async def cb_sub_view(call: CallbackQuery, sub_id=None):
 
     rows = []
     if sub["sub_url"].startswith("http"):
-        rows.append([InlineKeyboardButton(text="🔗 Подключиться", url=sub["sub_url"])])
+        rows.append([InlineKeyboardButton(text="🔗 Подключиться", url=subscription_page_url(sub["sub_url"]))])
         rows.append([InlineKeyboardButton(text="📲 QR-код", callback_data=f"sub_qr:{sub_id}")])
         link = sub["sub_url"]
         if len(link) <= 256:
