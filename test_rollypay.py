@@ -40,6 +40,10 @@ async def run(folder):
         nonces.add(req.headers["X-Nonce"])
         if req.method == "POST":
             body = await req.json()
+            if b.RP_TEST:
+                assert body.get("test") is True
+            else:
+                assert "test" not in body and "X-Test-Mode" not in req.headers
             assert body["payment_currency"] == "RUB" and body["payment_method"] in b.RP_METHODS
             pid = "pay_" + str(uuid.uuid4())
             payments[pid] = {
