@@ -129,11 +129,10 @@ TRIAL_GB = 10
 
 # Тарифы при покупке и продлении подписки (0 ГБ = безлимит)
 TARIFFS = {
-    "7d": {"title": "7 дней", "days": 7, "price": 49, "devices": 5, "gb": 0},
-    "1m": {"title": "1 месяц", "days": 30, "price": 149, "devices": 5, "gb": 0},
-    "3m": {"title": "3 месяца", "days": 90, "price": 399, "devices": 5, "gb": 0},
-    "6m": {"title": "6 месяцев", "days": 180, "price": 699, "devices": 5, "gb": 0},
-    "12m": {"title": "1 год", "days": 365, "price": 1199, "devices": 10, "gb": 0},
+    "1m": {"title": "1 месяц", "days": 30, "price": 149, "devices": 3, "gb": 0},
+    "3m": {"title": "3 месяца", "days": 90, "price": 399, "devices": 3, "gb": 0},
+    "6m": {"title": "6 месяцев", "days": 180, "price": 699, "devices": 3, "gb": 0},
+    "12m": {"title": "1 год", "days": 365, "price": 1199, "devices": 3, "gb": 0},
 }
 
 # Пакеты докупки устройств и гигабайт
@@ -141,9 +140,15 @@ ADD_DEVICES_PACKS = {
     "dev_1": {"label": "+1 устройство — 49₽", "devices": 1, "price": 49},
     "dev_3": {"label": "+3 устройства — 119₽", "devices": 3, "price": 119},
 }
+BS_INCLUDED_GB = 30
+BS_PRICE_PER_GB = 4
+# H1 panel API: bs_limit_gb on POST /create or POST /clients/{name}/h1cli.
+# GET returns aggregate bs_used_bytes and bs_limit_bytes on the primary panel.
+GIB = 1024**3
+PAID_DESCRIPTION = "• Обычные серверы: безлимитный трафик\n• 3 устройства\n• Белые списки: 30 ГБ\n• Дополнительные БС: 4 ₽/ГБ"
 ADD_GB_PACKS = {
-    "gb_25": {"label": "+25 ГБ — 49₽", "gb": 25, "price": 49},
-    "gb_100": {"label": "+100 ГБ — 129₽", "gb": 100, "price": 129},
+    f"bs_{n}": {"label": f"+{n} ГБ БС — {n * BS_PRICE_PER_GB} ₽", "gb": n, "price": n*BS_PRICE_PER_GB}
+    for n in (1, 5, 10, 25, 50)
 }
 
 DB_DIR = os.getenv("DATA_DIR", "").strip() or "data"
@@ -417,6 +422,7 @@ def upgrade_db(db):
             "auto_limit": "INTEGER",
             "auto_days": "INTEGER",
             "auto_last": "TEXT",
+            "bs_limit_gb": "INTEGER",
         },
         "promocodes": {"kind": "TEXT DEFAULT 'cash'", "expires": "TEXT", "new_only": "INTEGER DEFAULT 0"},
         "quotes": {"params": "TEXT", "discount": "INTEGER DEFAULT 0", "gateway": "TEXT", "source_end": "TEXT"},
@@ -458,9 +464,17 @@ def upgrade_db(db):
         SELECT 1 FROM rp_invoices i WHERE i.token=quotes.token AND i.uid=quotes.user_id
         AND i.method=quotes.gateway AND i.status='creating' AND i.pid IS NULL)""")
     db.execute("UPDATE rp_invoices SET status='canceled' WHERE status='creating' AND pid IS NULL")
+    TARIFFS.clear()
     TARIFFS.update({k: dict(v) for k, v in DEFAULT_TARIFFS.items()})
     for row in db.execute("SELECT * FROM tariffs"):
-        TARIFFS[row["code"]] = json.loads(row["params"])
+        if row["code"] in TARIFFS:
+            saved = json.loads(row["params"])
+            price = saved.get("price")
+            if isinstance(price, int) and 3 <= price <= 25000:
+                TARIFFS[row["code"]]["price"] = price
+    db.execute("UPDATE subscriptions SET auto_key=NULL,auto_limit=NULL,auto_days=NULL,auto_last=NULL")
+    # Keep paid or already funded orders for reconciliation; obsolete unpaid offers
+    # are rejected by current_quote rather than deleting payment records.
     db.execute("INSERT OR IGNORE INTO settings VALUES('v2_since',?)", (utcnow().isoformat(),))
     db.execute("UPDATE quotes SET state='failed' WHERE params IS NULL AND state='open'")
     db.commit()
@@ -855,6 +869,7 @@ def save_new_subscription(
     custom_title: Optional[str] = None,
     source: str = "gift",
     conn=None,
+    bs_limit_gb=None,
 ) -> dict:
     existing = get_user_subscriptions(user_id)
     num = len(existing) + 1
@@ -881,7 +896,7 @@ def save_new_subscription(
             ),
         )
         sub_id = cur.lastrowid
-        conn.execute("UPDATE subscriptions SET kind=? WHERE id=?", ("trial" if mark_trial else source, sub_id))
+        conn.execute("UPDATE subscriptions SET kind=?,bs_limit_gb=? WHERE id=?", ("trial" if mark_trial else source, 0 if mark_trial or source in ("ref_day","promosub","gift") else bs_limit_gb, sub_id))
         conn.execute("UPDATE users SET had_sub=1 WHERE user_id=?", (user_id,))
         conn.execute("DELETE FROM offers WHERE user_id=?", (user_id,))
         if source != "paid":
@@ -978,13 +993,27 @@ def h1_fed_get_id(entry, *fields):
     raise ValueError("Панель не вернула ID")
 
 
-def h1_fed_active_inbounds(data):
+def h1_is_bs_inbound(item):
+    flags = ("bs", "is_bs", "lte", "is_lte", "whitelist", "is_whitelist", "white_list")
+    if any(item.get(k) is True or str(item.get(k, "")).lower() in ("1","true","yes","on") for k in flags):
+        return True
+    desc = " ".join(str(item.get(k, "")) for k in ("name","remark","label","tag","channel","channels","type","mode","description","security")).lower()
+    return bool(re.search(r"бел[а-яё]*\s+спис|(?:^|[^\w])(?:бс|bs|lte|wscdn)(?:$|[^\w])|white[ _-]?list|cdn", desc))
+
+
+def h1_fed_active_inbounds(data, allow_bs=True):
     result = []
     for item in h1_fed_list(data, "inbounds"):
         if not isinstance(item, dict):
             raise ValueError("Неизвестный формат инбаунда")
         flags = [item.get(k) for k in ("enable", "enabled", "is_enabled", "active", "status")]
         if any(v is False or v == 0 or isinstance(v, str) and v.lower() in {"0", "false", "off", "disabled", "inactive", "stopped", "выкл"} for v in flags):
+            continue
+        if not allow_bs and h1_is_bs_inbound(item):
+            continue
+        if not allow_bs and not any(item.get(k) for k in ("name","remark","label","tag","channel","channels","description")):
+            # Unknown classification: never issue a possibly restricted inbound.
+            logging.warning("H1: skipped inbound without descriptive metadata")
             continue
         inbound_id = h1_fed_get_id(item, "id", "inbound_id", "uuid")
         if inbound_id not in result:
@@ -1008,11 +1037,12 @@ async def h1_fed_request(session, method, url, headers, payload=None):
         return 0, None
 
 
-async def h1_fed_targets(session, headers):
-    """Primary and all linked locations, with each location's own enabled inbound IDs."""
+async def h1_fed_bases(session, headers):
+    """Primary and all linked locations; no inbounds requested for revocation."""
     base = PANEL_URL.rstrip("/")
     status, data = await h1_fed_request(session, "GET", base + "/fed/lagg", headers)
     if status != 200:
+        logging.warning("H1 federation: discovery HTTP=%d", status)
         raise RuntimeError("Не удалось получить связку серверов")
     nodes = h1_fed_list(data, "nodes")
     bases = [base]
@@ -1028,14 +1058,21 @@ async def h1_fed_targets(session, headers):
             continue
         seen.add(node_id)
         bases.append(base + "/fed/lproxy/" + quote(node_id, safe=""))
+    return bases
+
+
+async def h1_fed_targets(session, headers, allow_bs=True):
+    """Resolve each location's own enabled inbound IDs before provisioning."""
+    bases = await h1_fed_bases(session, headers)
     # Preflight every location BEFORE provisioning any client. Failure cannot silently
     # turn a multi-location purchase into a single-location subscription.
     responses = await asyncio.gather(*(h1_fed_request(session, "GET", url + "/inbounds", headers) for url in bases))
     targets = []
-    for url, (code, body) in zip(bases, responses):
+    for location_no, (url, (code, body)) in enumerate(zip(bases, responses), 1):
         if code != 200:
+            logging.warning("H1 federation: inbounds location=%d HTTP=%d", location_no, code)
             raise RuntimeError("Не удалось получить инбаунды одной из локаций")
-        targets.append((url, h1_fed_active_inbounds(body)))
+        targets.append((url, h1_fed_active_inbounds(body, allow_bs=allow_bs)))
     return targets
 
 
@@ -1071,10 +1108,15 @@ async def h1_create_client(
     days: int,
     device_limit: int,
     traffic_limit_gb: int,
+    *,
+    allow_bs: bool = False,
 ) -> tuple[bool, str, str, str]:
+    allow_bs = bool(allow_bs and days >= 30)
     existing = get_user_subscriptions(user_id)
     idx = len(existing) + 1
-    panel_name = f"tg_{user_id}_{idx}_{uuid.uuid4().hex[:4]}" if idx > 1 else f"tg_{user_id}"
+    # Never reuse the first subscription name after a revocation. A previous
+    # record can remain on a linked location even when the DB row is gone.
+    panel_name = f"tg_{user_id}_{idx}_{uuid.uuid4().hex[:8]}"
     client_uuid = str(uuid.uuid4())
     headers = {
         "Authorization": f"Bearer {PANEL_API_KEY}",
@@ -1092,57 +1134,91 @@ async def h1_create_client(
         "device_limit": device_limit,
         "traffic_limit_gb": traffic_limit_gb,
         "manual": True,
-        "channels": ["main", "reality", "bs", "wscdn"],
+        "channels": ["main", "reality", "bs", "wscdn"] if allow_bs else ["main", "reality"],
     }
     attempted = []
     safe_name = quote(panel_name, safe="")
+    stage = "discovery"
     try:
         async with aiohttp.ClientSession() as session:
             try:
-                targets = await h1_fed_targets(session, headers)
-                # Avoid overwriting a pre-existing account with a different UUID.
-                checks = await asyncio.gather(*(h1_fed_request(session, "GET", url + "/clients/" + safe_name, headers) for url, _ in targets))
-                for status, data in checks:
-                    if status == 404:
-                        continue
-                    if status == 200 and h1_fed_same_client(data, client_uuid):
-                        continue
-                    raise RuntimeError("Имя клиента уже занято или одна из локаций недоступна")
-                for url, inbound_ids in targets:
+                targets = await h1_fed_targets(session, headers, allow_bs=allow_bs)
+                if not any(ids for _,ids in targets):
+                    raise RuntimeError("Нет разрешённых подключений")
+                # A rare collision is resolved by generating another new name,
+                # before creating anything. Never adopt/delete someone else's record.
+                stage = "name-preflight"
+                for attempt in range(3):
+                    checks = await asyncio.gather(*(h1_fed_request(session, "GET", url + "/clients/" + safe_name, headers) for url, _ in targets))
+                    collision = False
+                    for location_no, (status, data) in enumerate(checks, 1):
+                        if status == 404:
+                            continue
+                        if status == 200 and h1_fed_client(data):
+                            if not h1_fed_same_client(data, client_uuid):
+                                logging.warning("H1 federation: name collision user=%s location=%d", user_id, location_no)
+                                collision = True
+                            continue
+                        logging.warning("H1 federation: preflight user=%s location=%d HTTP=%d", user_id, location_no, status)
+                        raise RuntimeError("Не удалось проверить имя на одной из локаций")
+                    if not collision:
+                        break
+                    panel_name = f"tg_{user_id}_{idx}_{uuid.uuid4().hex[:8]}"
+                    safe_name = quote(panel_name, safe="")
+                    payload["name"] = panel_name
+                else:
+                    raise RuntimeError("Не удалось подобрать свободное имя клиента")
+                for location_no, (url, inbound_ids) in enumerate(targets, 1):
+                    stage = f"create-location-{location_no}"
                     endpoint = url + "/clients/" + safe_name
                     attempted.append(url)
-                    status, data = await h1_fed_request(session, "POST", url + "/create", headers, {**payload, "inbound_ids": inbound_ids})
+                    status, data = await h1_fed_request(session, "POST", url + "/create", headers, {
+                        **payload, "inbound_ids": inbound_ids,
+                        **({"bs_limit_gb": BS_INCLUDED_GB} if allow_bs and location_no == 1 else {}),
+                    })
                     # Even after timeout/conflict, check the exact UUID before deciding
                     # whether creation succeeded. Never adopt another person's record.
                     verify_status, verify_data = await h1_fed_request(session, "GET", endpoint, headers)
                     if verify_status != 200 or not h1_fed_same_client(verify_data, client_uuid):
+                        logging.warning("H1 federation: create user=%s location=%d POST=%d GET=%d", user_id, location_no, status, verify_status)
                         raise RuntimeError(f"Локация не подтвердила выдачу (HTTP {status})")
                     verified_client = h1_fed_client(verify_data)
                     membership = verified_client.get("inbound_ids")
-                    missing = isinstance(membership, list) and all(isinstance(x, (str, int)) for x in membership) and not set(inbound_ids).issubset({str(x) for x in membership})
+                    missing = isinstance(membership, list) and all(isinstance(x, (str, int)) for x in membership) and set(inbound_ids) != {str(x) for x in membership}
                     if missing or status not in (200, 201) or isinstance(data, dict) and data.get("ok") is False:
                         # A conflicting/ambiguous result can be a federation replication.
                         # PATCH only this verified UUID's local inbound membership.
                         patch_status, patch_data = await h1_fed_request(session, "PATCH", endpoint, headers, {"inbound_ids": inbound_ids, "channels": payload["channels"]})
                         if patch_status not in (200, 201, 204) or isinstance(patch_data, dict) and patch_data.get("ok") is False:
+                            logging.warning("H1 federation: membership user=%s location=%d PATCH=%d", user_id, location_no, patch_status)
                             raise RuntimeError("Не удалось подтвердить подключения на локации")
                         check_code, check_data = await h1_fed_request(session, "GET", endpoint, headers)
                         if check_code != 200 or not h1_fed_same_client(check_data, client_uuid):
                             raise RuntimeError("Локация не подтвердила клиента после настройки")
                         membership = h1_fed_client(check_data).get("inbound_ids")
-                        if isinstance(membership, list) and all(isinstance(x, (str, int)) for x in membership) and not set(inbound_ids).issubset({str(x) for x in membership}):
-                            raise RuntimeError("Не все инбаунды добавлены")
+                        verified_client = h1_fed_client(check_data)
+                    if isinstance(membership, list) and all(isinstance(x, (str, int)) for x in membership) and set(inbound_ids) != {str(x) for x in membership}:
+                        raise RuntimeError("Набор инбаундов не подтверждён")
                 # Read the single aggregated URL only AFTER all locations succeeded.
+                stage = "final-subscription"
                 final_status, final_data = await h1_fed_request(session, "GET", targets[0][0] + "/clients/" + safe_name, headers)
                 if final_status != 200 or not h1_fed_same_client(final_data, client_uuid):
                     raise RuntimeError("Основная панель не подтвердила подписку")
                 c_obj = h1_fed_client(final_data)
+                # The primary panel is authoritative for the aggregate BS quota.
+                if allow_bs and panel_bs_limit(c_obj) != BS_INCLUDED_GB:
+                    # A replication conflict or default quota may have changed it.
+                    # Only use the dedicated endpoint, never PATCH a BS limit.
+                    if panel_bs_limit(c_obj) is None:
+                        raise RuntimeError("В H1 не включён отдельный учёт трафика БС")
+                    if not await h1_set_bs_limit(session,headers,targets[0][0]+"/clients/"+safe_name,client_uuid,BS_INCLUDED_GB):
+                        raise RuntimeError("Панель не подтвердила лимит БС")
                 sub_url = c_obj.get("sub_url") or c_obj.get("subscription_url") or final_data.get("sub_url") or final_data.get("subscription_url")
                 if not isinstance(sub_url, str) or not https_url(sub_url):
                     raise RuntimeError("Основная панель не вернула рабочий адрес подписки")
                 return True, sub_url, client_uuid, panel_name
             except Exception as exc:
-                logging.warning("H1 federation provisioning failed: %s", type(exc).__name__)
+                logging.warning("H1 federation provisioning failed user=%s stage=%s error=%s", user_id, stage, type(exc).__name__)
                 if attempted and not await h1_fed_rollback(session, headers, attempted, panel_name, client_uuid):
                     logging.error("H1 federation: не подтверждён откат частичной выдачи для %s", panel_name)
                     return False, "Не все локации подтвердили выдачу. Обратитесь в поддержку для проверки подписки.", client_uuid, panel_name
@@ -1150,6 +1226,82 @@ async def h1_create_client(
     except Exception as exc:
         logging.warning("H1 federation session: %s", type(exc).__name__)
         return False, "Нет связи с панелью.", client_uuid, panel_name
+
+
+def panel_bs_limit(info):
+    if not isinstance(info,dict):
+        return None
+    v = info.get("bs_limit_bytes")
+    try:
+        n = int(v)
+        return n / GIB if 0 <= n < 2**53 else None
+    except (ValueError,TypeError,OverflowError):
+        return None
+
+
+def panel_bs_used(info):
+    try:
+        n = int(info["bs_used_bytes"])
+        return n / GIB if 0 <= n < 2**53 else None
+    except (ValueError,TypeError,KeyError,OverflowError):
+        return None
+
+
+async def h1_set_bs_limit(session,headers,endpoint,client_uuid,bs_limit):
+    # The H1 docs specify that this operation applies across the entire federation.
+    await h1_fed_request(session,"POST",endpoint+"/h1cli",headers,{"bs_limit_gb":bs_limit})
+    code, data = await h1_fed_request(session,"GET",endpoint,headers)
+    return bool(code==200 and h1_fed_same_client(data,client_uuid)
+                and panel_bs_limit(h1_fed_client(data)) == bs_limit)
+
+
+async def h1_paid_update(sub, end, devices, gb, bs_limit, enable_membership=False):
+    """Set an absolute aggregate quota on the primary panel, verify readback.
+    On an uncertain write, raise instead of refunding an already applied benefit."""
+    if bs_limit < 1:
+        return False
+    headers = {"Authorization": f"Bearer {PANEL_API_KEY}", "Content-Type":"application/json","Accept":"application/json"}
+    name = quote(sub["panel_name"],safe="")
+    primary = PANEL_URL.rstrip("/") + "/clients/" + name
+    async with aiohttp.ClientSession() as session:
+        try:
+            code, data = await h1_fed_request(session,"GET",primary,headers)
+            if code != 200 or not h1_fed_same_client(data,sub["vpn_uuid"]) or panel_bs_limit(h1_fed_client(data)) is None:
+                return False
+            if enable_membership:
+                targets = await h1_fed_targets(session,headers,allow_bs=True)
+                for base, ids in targets:
+                    code, data = await h1_fed_request(session,"GET",base+"/clients/"+name,headers)
+                    if code != 200 or not h1_fed_same_client(data,sub["vpn_uuid"]):
+                        return False
+        except Exception:
+            return False
+        # Apply the quota BEFORE adding BS membership, to avoid unlimited access.
+        if not await h1_set_bs_limit(session,headers,primary,sub["vpn_uuid"],bs_limit):
+            raise RuntimeError("Не подтверждён лимит БС после h1cli")
+        if enable_membership:
+            for base, ids in targets:
+                endpoint = base+"/clients/"+name
+                payload = {"expires_at":unix_utc(parse_date(end)),"device_limit":devices,
+                           "traffic_limit_gb":gb,"enable":True,
+                           "inbound_ids":ids,"channels":["main","reality","bs","wscdn"]}
+                status, result = await h1_fed_request(session,"PATCH",endpoint,headers,payload)
+                code, check = await h1_fed_request(session,"GET",endpoint,headers)
+                client = h1_fed_client(check)
+                if code != 200 or not h1_fed_same_client(check,sub["vpn_uuid"]):
+                    raise RuntimeError("Не подтверждён клиент после продления")
+                membership = client.get("inbound_ids")
+                if isinstance(membership,list):
+                    if set(map(str,membership))!=set(ids):
+                        raise RuntimeError("Не подтверждены подключения при продлении")
+                elif status not in (200,201,204) or isinstance(result,dict) and result.get("ok") is False:
+                    raise RuntimeError("Не подтверждены подключения при продлении")
+                if client.get("expires_at") != payload["expires_at"] or client.get("device_limit") != devices or client.get("traffic_limit_gb") != gb:
+                    raise RuntimeError("Не подтверждены срок/лимиты при продлении")
+            code, check = await h1_fed_request(session,"GET",primary,headers)
+            if code != 200 or not h1_fed_same_client(check,sub["vpn_uuid"]) or panel_bs_limit(h1_fed_client(check))!=bs_limit:
+                raise RuntimeError("Не подтверждён итоговый лимит БС")
+    return True
 
 
 async def h1_patch_client(
@@ -1166,13 +1318,11 @@ async def h1_patch_client(
     }
     expire_ts = unix_utc(parse_date(new_end_iso))
     payload = {
-        "expire": expire_ts,
+        "expires_at": expire_ts,
         "device_limit": device_limit,
-        "traffic_limit": traffic_limit_gb,
+        "traffic_limit_gb": traffic_limit_gb,
         "enable": True,
     }
-    if add_days > 0:
-        payload["days"] = add_days
     try:
         async with aiohttp.ClientSession() as session:
             async with session.patch(
@@ -1187,26 +1337,45 @@ async def h1_patch_client(
         return False
 
 
-async def h1_delete_or_disable_client(panel_name: str) -> bool:
+async def h1_delete_or_disable_client(panel_name: str, client_uuid: str) -> bool:
+    """Revoke one known subscription on every linked location; keep DB row on uncertainty."""
     headers = {
         "Authorization": f"Bearer {PANEL_API_KEY}",
         "Content-Type": "application/json",
         "Accept": "application/json",
     }
     try:
+        uuid.UUID(str(client_uuid))
         async with aiohttp.ClientSession() as session:
-            async with session.delete(f"{PANEL_URL}/clients/{panel_name}", headers=headers, timeout=15) as resp:
-                if resp.status in (200, 204, 404):
-                    return True
-            async with session.patch(
-                f"{PANEL_URL}/clients/{panel_name}",
-                json={"enable": False, "expire": 1},
-                headers=headers,
-                timeout=15,
-            ) as p_resp:
-                return p_resp.status in (200, 201, 204)
-    except Exception as e:
-        logging.warning(f"Panel delete/disable error ({panel_name}): {e}")
+            bases = await h1_fed_bases(session, headers)
+            safe_name = quote(panel_name, safe="")
+            endpoints = [url + "/clients/" + safe_name for url in bases]
+            checks = await asyncio.gather(*(h1_fed_request(session, "GET", endpoint, headers) for endpoint in endpoints))
+            for i, (status, data) in enumerate(checks, 1):
+                if status == 404:
+                    continue
+                if status != 200 or not h1_fed_same_client(data, client_uuid):
+                    logging.warning("H1 revocation preflight location=%d HTTP=%d", i, status)
+                    return False
+            # Remove remote copies before primary. Federation may already have
+            # removed a copy after a preceding deletion; 404 is expected then.
+            for endpoint in reversed(endpoints):
+                status, data = await h1_fed_request(session, "GET", endpoint, headers)
+                if status == 404:
+                    continue
+                if status != 200 or not h1_fed_same_client(data, client_uuid):
+                    return False
+                code, result = await h1_fed_request(session, "DELETE", endpoint, headers)
+                if code not in (200, 204, 404) or isinstance(result, dict) and result.get("ok") is False:
+                    # Ambiguous DELETE: verify before deciding whether to stop.
+                    verify, _ = await h1_fed_request(session, "GET", endpoint, headers)
+                    if verify != 404:
+                        logging.warning("H1 revocation DELETE=%d verify=%d", code, verify)
+                        return False
+            verified = await asyncio.gather(*(h1_fed_request(session, "GET", endpoint, headers) for endpoint in endpoints))
+            return all(status == 404 for status, _ in verified)
+    except Exception as exc:
+        logging.warning("H1 federation revocation error: %s", type(exc).__name__)
         return False
 
 
@@ -1312,7 +1481,7 @@ async def process_referral_signup_reward(bot, invited_user_id):
                 sub["panel_name"], end, sub["device_limit"], sub["traffic_limit_gb"], add_days=1
             )
         else:
-            ok, url, key, name = await h1_create_client(ref, 1, 5, 0)
+            ok, url, key, name = await h1_create_client(ref, 1, 3, 0)
         if not ok:
             incident(ref, "Бонус за приглашение")
             await alert(bot, "error", ref, "Бонус за друга не выдан. Повтор при следующем запуске приглашённым.")
@@ -1327,7 +1496,7 @@ async def process_referral_signup_reward(bot, invited_user_id):
                 post(db, ref, 0, "ref_day", sub["id"])
             else:
                 save_new_subscription(
-                    ref, name, key, url, 1, 5, 0, custom_title="🎁 Бонус за друга", source="ref_day", conn=db
+                    ref, name, key, url, 1, 3, 0, custom_title="🎁 Бонус за друга", source="ref_day", conn=db
                 )
         with suppress(Exception):
             await bot.send_message(ref, "🎉 За приглашение друга начислен один день подписки!")
@@ -1925,7 +2094,7 @@ def reset_checkout(token):
 
 async def resume_cart(bot, uid):
     user = get_user(uid)
-    if user and user["cart"] and open_quote(uid, user["cart"]):
+    if user and user["cart"] and (q := open_quote(uid, user["cart"])) and current_quote(q):
         await tell(
             bot,
             uid,
@@ -2369,17 +2538,43 @@ async def cb_main_menu(call: CallbackQuery, state: FSMContext):
 
 
 # ================= ПРОБНАЯ ПОДПИСКА =================
-def subscription_page_url(link: str) -> str:
-    # Передаём персональную ссылку во фрагменте URL, не в HTTP-параметрах.
+def subscription_page_url(link: str, sub=None, info=None) -> str:
     if not https_url(link):
         return link
-    return "https://terriervpn.aclclouds.online/#sub=" + quote(link, safe="")
+    url = "https://terriervpn.aclclouds.online/#sub=" + quote(link, safe="")
+    if not sub:
+        return url
+    info = info or {}
+    meta = {"title": str(sub["title"])[:120],
+            "expire": unix_utc(parse_date(sub["sub_end"])),
+            "as_of": unix_utc(utcnow())}
+    if isinstance(info.get("expires_at"),int) and 0 <= info["expires_at"] < 253402300800:
+        meta["expire"] = info["expires_at"]
+    try:
+        total = float(info.get("traffic_limit_gb",sub["traffic_limit_gb"]))
+        if 0 <= total <= 1000000:
+            meta["total"] = round(total*1024**3)
+    except (ValueError,TypeError,OverflowError):
+        pass
+    try:
+        used = info.get("traffic_used_bytes")
+        if used is None and info.get("traffic_used_gb") is not None:
+            used = float(info["traffic_used_gb"])*1024**3
+        if used is not None and 0 <= float(used) < 2**53:
+            meta["used"] = round(float(used))
+    except (ValueError,TypeError,OverflowError):
+        pass
+    if isinstance(info.get("enable"),bool):
+        meta["enabled"]=info["enable"]
+    return url + "&meta=" + quote(json.dumps(meta,ensure_ascii=False,separators=(",",":")),safe="")
 
 
-def post_purchase_kb(sub_url: str, sub_id: int) -> InlineKeyboardMarkup:
+async def post_purchase_kb(sub_url: str, sub_id: int) -> InlineKeyboardMarkup:
     rows = []
+    sub = get_subscription_by_id(sub_id)
+    info = await h1_get_client_info(sub["panel_name"]) if sub else None
     if sub_url.startswith("http"):
-        rows.append([InlineKeyboardButton(text="🔗 Подключиться", url=subscription_page_url(sub_url))])
+        rows.append([InlineKeyboardButton(text="🔗 Подключиться", url=subscription_page_url(sub_url,sub,info))])
     rows.append([InlineKeyboardButton(text="🔐 Открыть подписку", callback_data=f"sub_view:{sub_id}")])
     rows.append([InlineKeyboardButton(text="В меню", callback_data="main_menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -2421,6 +2616,7 @@ async def cb_trial_menu(call: CallbackQuery):
         f"• Срок действия: <b>{TRIAL_DAYS} дня</b>\n"
         f"• Трафик: <b>{TRIAL_GB} ГБ</b>\n"
         f"• Лимит устройств: <b>{TRIAL_DEVICES}</b>\n"
+        "• Белые списки: не включены\n"
         f"• Стоимость: <b>Бесплатно (0₽)</b>\n\n"
         f"Нажмите кнопку ниже для активации:",
         reply_markup=kb,
@@ -2482,7 +2678,7 @@ async def cb_get_trial(call: CallbackQuery):
 
         await call.message.answer(
             f"<blockquote>✅ Подписка на {TRIAL_DAYS} дн. создана!\n💰 Списано: 0₽</blockquote>",
-            reply_markup=post_purchase_kb(res_or_err, sub["id"]),
+            reply_markup=await post_purchase_kb(res_or_err, sub["id"]),
         )
     finally:
         PROCESSING_USERS.discard(uid)
@@ -2501,23 +2697,25 @@ async def cb_buy_menu(call: CallbackQuery):
         return
 
     await call.answer()
-    rows = [[btn("👤 Себе", "plans:buy"), btn("🎁 Другу", "plans:present")]]
-    if one("SELECT 1 FROM gifts WHERE buyer=?", (uid,)):
-        rows.append([btn("🎁 Мои подарки", "gifts:0")])
+    rows = []
+    for key,t in TARIFFS.items():
+        price,_ = get_tariff_price(t["price"],uid)
+        rows.append([btn(f"{t['title']} — {price} ₽",f"plan:buy:{key}")])
     cart = get_user(uid)["cart"]
-    if cart and open_quote(uid, cart):
+    if cart and (cart_quote := open_quote(uid, cart)) and current_quote(cart_quote):
         rows.append([btn("🛒 Продолжить покупку", "choose:" + cart)])
+    rows.append([btn("💰 Пополнить баланс", "topup_menu")])
     rows.append([btn("↩️ Назад", "main_menu")])
     with suppress(TelegramBadRequest):
         await call.message.delete()
-    await send_screen(call.message, "buy", "🚀 <b>Кому покупаем подписку?</b>", reply_markup=keyboard(rows))
+    await send_screen(call.message, "buy", "🚀 <b>Купить подписку</b>\n\n" + PAID_DESCRIPTION + f"\n\nБаланс {get_user(uid)['balance']:.2f} ₽", reply_markup=keyboard(rows))
 
 
 @router.callback_query(F.data.startswith("plans:"))
 async def plans(call: CallbackQuery):
     await call.answer()
     kind = call.data.split(":")[1]
-    if kind not in ("buy", "present"):
+    if kind != "buy":
         return
     uid = call.from_user.id
     rows = []
@@ -2528,7 +2726,7 @@ async def plans(call: CallbackQuery):
     txt = (
         "🎁 <b>Подарок другу</b>\nСрок начнётся после активации одноразовой ссылки."
         if kind == "present"
-        else "🚀 <b>Выберите тариф</b>"
+        else "🚀 <b>Выберите тариф</b>\n\n" + PAID_DESCRIPTION
     )
     if disc:
         txt += f"\n🏷 Скидка {disc}% уже учтена."
@@ -2546,7 +2744,7 @@ async def checkout(call: CallbackQuery):
     else:
         kind = fields[1] if len(fields) == 3 else "buy"
         key = fields[-1]
-        if kind not in ("buy", "present") or key not in TARIFFS:
+        if kind != "buy" or key not in TARIFFS:
             return
         token = make_quote(uid, kind, 0, key, get_tariff_price(TARIFFS[key]["price"], uid)[0])
     q = open_quote(uid, token)
@@ -2564,7 +2762,7 @@ async def checkout(call: CallbackQuery):
     title = {"renew": "Продление", "buy": "Подписка себе", "present": "Подарок другу"}[q["kind"]]
     await screen(
         call,
-        f"🧾 <b>{title}</b>\n{t['title']} · {t['days']} дн. · от {t['devices']} устр.\n"
+        f"🧾 <b>{title}</b>\n{t['title']} · {t['days']} дн.\n\n{PAID_DESCRIPTION}\n\n"
         f"К оплате <b>{q['price']} ₽</b>\n\nВыберите способ оплаты.",
         rows,
     )
@@ -2600,6 +2798,8 @@ def snapshot(q):
 
 
 def current_quote(q):
+    if q["kind"] == "present":
+        return False
     t = TARIFFS.get(q["item"]) or ADD_DEVICES_PACKS.get(q["item"]) or ADD_GB_PACKS.get(q["item"])
     if not t or not q["params"] or t != snapshot(q):
         return False
@@ -2659,8 +2859,8 @@ def reserve(uid, token):
                 return None, "Подписка не найдена."
             if kind != "renew" and not _is_sub_active(sub["sub_end"]):
                 return None, "Сначала продлите подписку."
-            if kind == "gb" and sub["traffic_limit_gb"] <= 0:
-                return None, "Трафик уже безлимитный."
+            if kind == "gb" and (sub["kind"] not in ("paid","claimed","legacy") or sub.get("bs_limit_gb")==0):
+                return None, "Докупка БС доступна только для платной подписки с подтверждённым лимитом."
         if not db.execute(
             "UPDATE users SET balance=ROUND(balance-?,2) WHERE user_id=? AND balance>=?", (price, uid, price)
         ).rowcount:
@@ -2699,23 +2899,55 @@ async def fulfill(q):
     if kind == "present":
         return issue_gift(q)
     if kind == "buy":
-        ok, url, key, name = await h1_create_client(uid, tariff["days"], tariff["devices"], tariff["gb"])
+        ok, url, key, name = await h1_create_client(uid, tariff["days"], tariff["devices"], tariff["gb"], allow_bs=True)
     else:
         sub = owned(uid, q["sub_id"])
         if not sub:
             return None
         devices, gb, end = sub["device_limit"], sub["traffic_limit_gb"], sub["sub_end"]
         days = 0
+        bs_limit = sub.get("bs_limit_gb")
         if kind == "renew":
             days = tariff["days"]
             end = (max(utcnow(), parse_date(end)) + timedelta(days=days)).isoformat()
             devices = max(tariff["devices"], devices)
             gb = tariff["gb"]
+            info = await h1_get_client_info(sub["panel_name"])
+            old_bs = panel_bs_limit(info)
+            if not info:
+                return None
+            # Preserve purchased remaining traffic. Each paid renewal grants another 30 GB.
+            if days < 30:
+                # Honour previously funded shorter orders without granting new BS.
+                ok = await h1_patch_client(sub["panel_name"],end,devices,gb)
+            else:
+                if old_bs is None:
+                    return None
+                # A legacy unlimited BS subscription receives 30 GB additional
+                # from its present usage, rather than being instantly exhausted.
+                old_used = panel_bs_used(info)
+                if old_bs == 0 and old_used is None:
+                    return None
+                had_bs = sub.get("bs_limit_gb") != 0 and sub["kind"] not in ("trial","ref_day","promosub","gift")
+                base_bs = max(old_bs,bs_limit or 0) if had_bs and old_bs > 0 else (old_used or 0)
+                bs_limit = base_bs + BS_INCLUDED_GB
+                ok = await h1_paid_update(sub,end,devices,gb,bs_limit,enable_membership=True)
         elif kind == "device":
-            devices += ADD_DEVICES_PACKS[item]["devices"]
+            devices += tariff["devices"]
+            ok = await h1_patch_client(sub["panel_name"], end, devices, gb)
+        elif kind == "gb" and item.startswith("gb_"):
+            gb += tariff["gb"]
+            ok = await h1_patch_client(sub["panel_name"], end, devices, gb)
+        elif kind == "gb":
+            if sub["kind"] not in ("paid","claimed","legacy") or sub.get("bs_limit_gb")==0 or not _is_sub_active(end):
+                return None
+            old_bs = panel_bs_limit(await h1_get_client_info(sub["panel_name"]))
+            if old_bs is None or old_bs <= 0:
+                return None
+            bs_limit = old_bs + tariff["gb"]
+            ok = await h1_paid_update(sub,end,devices,gb,bs_limit)
         else:
-            gb += ADD_GB_PACKS[item]["gb"]
-        ok = await h1_patch_client(sub["panel_name"], end, devices, gb, add_days=days)
+            return None
     if not ok:
         return None
     ref, bonus = None, 0
@@ -2726,7 +2958,7 @@ async def fulfill(q):
             raise RuntimeError("Заказ не зарезервирован")
         if kind == "buy":
             sub = save_new_subscription(
-                uid, name, key, url, tariff["days"], tariff["devices"], tariff["gb"], source="paid", conn=db
+                uid, name, key, url, tariff["days"], tariff["devices"], tariff["gb"], source="paid", conn=db, bs_limit_gb=BS_INCLUDED_GB if tariff["days"]>=30 else 0
             )
         else:
             title, source = sub["title"], sub["kind"]
@@ -2735,9 +2967,9 @@ async def fulfill(q):
                 if sub["kind"] in ("trial", "ref_day"):
                     title = f"⚡ VPN - №{sub['id']}"
             if not db.execute(
-                """UPDATE subscriptions SET device_limit=?,traffic_limit_gb=?,sub_end=?,title=?,kind=?
+                """UPDATE subscriptions SET device_limit=?,traffic_limit_gb=?,sub_end=?,title=?,kind=?,bs_limit_gb=?
                 WHERE id=? AND user_id=? AND sub_end=?""",
-                (devices, gb, end, title, source, sub["id"], uid, sub["sub_end"]),
+                (devices, gb, end, title, source, bs_limit, sub["id"], uid, sub["sub_end"]),
             ).rowcount:
                 raise RuntimeError("Подписка изменилась во время операции")
             db.execute("UPDATE users SET sub_end=? WHERE user_id=? AND vpn_key=?", (end, uid, sub["sub_url"]))
@@ -2781,8 +3013,12 @@ async def run_order(bot, q, call=None):
     elif call and q["kind"] != "buy":
         await cb_sub_view(call, sub_id=sub["id"])
     else:
-        text = f"✅ {LABELS[q['kind']]} · {snapshot(q)['days']} дн.\n💰 Оплачено {q['price']} ₽"
-        kb = post_purchase_kb(sub["sub_url"], sub["id"])
+        bought = snapshot(q)
+        description = (f"{bought['days']} дн." if "days" in bought else
+                       f"+{bought['devices']} устр." if "devices" in bought else
+                       f"+{bought['gb']} ГБ БС")
+        text = f"✅ {LABELS[q['kind']]} · {description}\n💰 Оплачено {q['price']} ₽"
+        kb = await post_purchase_kb(sub["sub_url"], sub["id"])
         if call:
             try:
                 await call.message.edit_text(text, reply_markup=kb)
@@ -2902,7 +3138,7 @@ async def claim(call: CallbackQuery):
             await call.answer("Активируем подарок…")
         g = one("SELECT * FROM gifts WHERE token=?", (token,))
         t = json.loads(g["params"])
-        ok, url, key, name = await h1_create_client(uid, t["days"], t["devices"], t["gb"])
+        ok, url, key, name = await h1_create_client(uid, t["days"], t["devices"], t["gb"], allow_bs=t["days"]>=30)
         if not ok:
             change("UPDATE gifts SET status='ready',receiver=NULL WHERE token=?", (token,))
             incident(uid, "Выдача подарка")
@@ -2910,9 +3146,9 @@ async def claim(call: CallbackQuery):
         with db_conn() as db:
             db.execute("UPDATE gifts SET status='claimed' WHERE token=?", (token,))
             sub = save_new_subscription(
-                uid, name, key, url, t["days"], t["devices"], t["gb"], source="claimed", conn=db
+                uid, name, key, url, t["days"], t["devices"], t["gb"], source="claimed", conn=db, bs_limit_gb=BS_INCLUDED_GB if t["days"]>=30 else 0
             )
-        await call.message.edit_text("🎁 Подарок активирован!", reply_markup=post_purchase_kb(url, sub["id"]))
+        await call.message.edit_text("🎁 Подарок активирован!", reply_markup=await post_purchase_kb(url, sub["id"]))
         await tell(call.bot, g["buyer"], "🎁 Друг активировал ваш подарок!")
     finally:
         PROCESSING_USERS.discard(uid)
@@ -3158,11 +3394,9 @@ async def cb_sub_view(call: CallbackQuery, sub_id=None):
     if info:
         dev_limit = info.get("device_limit") or info.get("max_devices") or dev_limit
         panel_limit_gb = _fmt_gb(
-            info.get("traffic_limit")
-            if info.get("traffic_limit") is not None
-            else info.get("total_gb", local_gb_limit)
+            info.get("traffic_limit_gb", info.get("traffic_limit",info.get("total_gb",local_gb_limit)))
         )
-        used_gb = _fmt_gb(info.get("traffic_used") or info.get("used_gb") or 0)
+        used_gb = _fmt_gb(info.get("traffic_used_gb",info.get("traffic_used") or info.get("used_gb") or 0))
         if panel_limit_gb <= 0:
             is_unlimited = True
             gb_text = f"∞ (потрачено {used_gb} ГБ)"
@@ -3173,8 +3407,7 @@ async def cb_sub_view(call: CallbackQuery, sub_id=None):
 
     rows = []
     if sub["sub_url"].startswith("http"):
-        rows.append([InlineKeyboardButton(text="🔗 Подключиться", url=subscription_page_url(sub["sub_url"]))])
-        rows.append([InlineKeyboardButton(text="📲 QR-код", callback_data=f"sub_qr:{sub_id}")])
+        rows.append([InlineKeyboardButton(text="🔗 Подключиться", url=subscription_page_url(sub["sub_url"],sub,info))])
         link = sub["sub_url"]
         if len(link) <= 256:
             rows.append([InlineKeyboardButton(text="📋 Скопировать ссылку", copy_text=CopyTextButton(text=link))])
@@ -3183,17 +3416,16 @@ async def cb_sub_view(call: CallbackQuery, sub_id=None):
         alt = alternative(link)
         if alt:
             rows.append([InlineKeyboardButton(text="🌐 Резервная страница", url=alt)])
-    rows.append(
-        [
-            btn("📖 Инструкции", f"how:{sub_id}"),
-            btn("🔄 Авто · " + ("ВКЛ" if sub["auto_key"] else "ВЫКЛ"), f"auto:{sub_id}"),
-        ]
-    )
-
     rows.append([InlineKeyboardButton(text="📱 Текущие устройства", callback_data=f"sub_devs:{sub_id}")])
     rows.append([InlineKeyboardButton(text="➕ Докупить устройства", callback_data=f"sub_add_dev:{sub_id}")])
-    if not is_unlimited:
-        rows.append([InlineKeyboardButton(text="📶 Докупить гигабайты", callback_data=f"sub_add_gb:{sub_id}")])
+    bs_limit = panel_bs_limit(info)
+    paid_bs = sub["kind"] in ("paid","claimed","legacy") and sub.get("bs_limit_gb") != 0 and bs_limit is not None and bs_limit > 0
+    if paid_bs:
+        rows.append([InlineKeyboardButton(text="📶 Докупить БС (4 ₽/ГБ)", callback_data=f"sub_add_gb:{sub_id}")])
+    bs_text = f"{bs_limit:g} ГБ" if paid_bs else ("не включены" if sub.get("bs_limit_gb")==0 or sub["kind"] in ("trial","ref_day","promosub") else ("без отдельного лимита" if bs_limit == 0 else "нет подтверждённых данных"))
+    used_bs = panel_bs_used(info)
+    if paid_bs and used_bs is not None:
+        bs_text = f"{max(0,bs_limit-used_bs):.2f} ГБ из {bs_limit:g} ГБ"
     rows.append([InlineKeyboardButton(text="🔄 Продлить подписку", callback_data=f"sub_renew:{sub_id}")])
     rows.append([InlineKeyboardButton(text="↩️ Назад", callback_data="my_subs")])
 
@@ -3201,7 +3433,8 @@ async def cb_sub_view(call: CallbackQuery, sub_id=None):
         f"<b>{sub['title']}</b>\n"
         f"<blockquote>📅 Действует до: {dt_str}\n"
         f"🖥 Лимит устройств: {dev_limit}\n"
-        f"📶 Лимит гигабайт: {gb_text}</blockquote>"
+        f"📶 Обычный трафик: {gb_text}\n"
+        f"📶 Белые списки: {bs_text}</blockquote>"
     )
 
     if call.message.photo:
@@ -3220,31 +3453,9 @@ async def cb_sub_view(call: CallbackQuery, sub_id=None):
 
 @router.callback_query(F.data.startswith("sub_qr:"))
 async def subscription_qr(call: CallbackQuery):
-    sub = owned(call.from_user.id, int(call.data.split(":")[1]))
-    if not sub or not https_url(sub["sub_url"]):
-        return await call.answer("Подписка недоступна.", show_alert=True)
-    await call.answer()
-
-    def render():
-        import qrcode
-
-        stream = io.BytesIO()
-        qrcode.make(sub["sub_url"]).save(stream, format="PNG")
-        return stream.getvalue()
-
-    try:
-        image = await asyncio.to_thread(render)
-        await call.message.answer_photo(
-            BufferedInputFile(image, filename="terrier.png"),
-            caption="Отсканируйте QR-код в приложении. Не передавайте код другим людям.",
-            protect_content=True,
-        )
-    except Exception as exc:
-        logging.warning("QR: %s", type(exc).__name__)
-        await call.message.answer("Не удалось сформировать QR-код. Используйте кнопку «Подключиться».")
+    return await cb_sub_view(call,int(call.data.split(":")[1]))
 
 
-# ================= ТЕКУЩИЕ УСТРОЙСТВА =================
 def _extract_devices_list(info: Optional[dict]) -> list[tuple[str, str]]:
     if not info:
         return []
@@ -3282,7 +3493,7 @@ async def _render_sub_devices_view(message: Message, sub: dict, removed_key: Opt
 
     kb_rows = []
     if devices:
-        dev_lines = [f"{i}. <code>{escape(label)}</code>" for i, (_, label) in enumerate(devices, 1)]
+        dev_lines = [f"{i}. <code>{escape(label)}</code>" + (" — старый запрос сайта, можно удалить" if "Terrier VPN subscription metadata" in label else "") for i, (_, label) in enumerate(devices, 1)]
         for idx, (_, label) in enumerate(devices):
             short_label = (label[:24] + "…") if len(label) > 25 else label
             kb_rows.append(
@@ -3412,8 +3623,12 @@ async def cb_sub_add_gb(call: CallbackQuery):
         await call.answer("Подписка не найдена.", show_alert=True)
         return
     sub = get_subscription_by_id(sub_id)
-    if not sub or sub["traffic_limit_gb"] <= 0:
-        await call.answer("ℹ️ У этой подписки безлимитный трафик!", show_alert=True)
+    if not sub or sub["kind"] not in ("paid","claimed","legacy") or sub.get("bs_limit_gb")==0 or not _is_sub_active(sub["sub_end"]):
+        await call.answer("Докупка БС доступна для активной платной подписки.",show_alert=True)
+        return
+    limit = panel_bs_limit(await h1_get_client_info(sub["panel_name"]))
+    if limit is None or limit <= 0:
+        await call.answer("Панель не подтвердила лимит БС. Обратитесь в поддержку.",show_alert=True)
         return
 
     rows = [
@@ -3426,7 +3641,7 @@ async def cb_sub_add_gb(call: CallbackQuery):
     ]
     rows.append([InlineKeyboardButton(text="↩️ Назад", callback_data=f"sub_view:{sub_id}")])
     await call.message.edit_text(
-        "📶 <b>Докупка гигабайт трафика</b>\nВыберите дополнительный пакет ГБ:",
+        "📶 <b>Докупка трафика белых списков</b>\n1 ГБ = 4 ₽. Дополнительный трафик добавляется к текущему лимиту.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
     )
 
@@ -3450,7 +3665,7 @@ async def cb_sub_renew(call: CallbackQuery):
         )
     rows.append([InlineKeyboardButton(text="↩️ Назад", callback_data=f"sub_view:{sub_id}")])
     await call.message.edit_text(
-        "🔄 <b>Продление подписки</b>\nВыберите срок продления. Оплаченный тариф включает безлимитный трафик. Лимит устройств не уменьшится.",
+        "🔄 <b>Продление подписки</b>\nВыберите срок продления.\n\n" + PAID_DESCRIPTION + "\nЛимит устройств не уменьшится; к лимиту БС добавится 30 ГБ.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
     )
 
@@ -3545,7 +3760,7 @@ async def redeem(message, uid, code, sid):
                     sub["panel_name"], end, devices, gb, add_days=n if kind == "days" else 0
                 )
             else:
-                ok, url, key, name = await h1_create_client(uid, n, 5, 0)
+                ok, url, key, name = await h1_create_client(uid, n, 3, 0)
             with db_conn() as db:
                 if not ok:
                     db.execute("DELETE FROM promo_uses WHERE user_id=? AND code=?", (uid, code))
@@ -3563,7 +3778,7 @@ async def redeem(message, uid, code, sid):
                         )
                         log_op(db, uid, 0, "promo", sid)
                     else:
-                        save_new_subscription(uid, name, key, url, n, 5, 0, source="promosub", conn=db)
+                        save_new_subscription(uid, name, key, url, n, 3, 0, source="promosub", conn=db)
             if not ok:
                 incident(uid, "Ошибка промокода")
                 return await message.answer("Не удалось применить промокод. Активация сохранена, повторите позже.")
@@ -3785,105 +4000,15 @@ async def sub_options(call: CallbackQuery):
     back = [btn("↩️ К подписке", "sub_view:" + sid)]
     if action == "copy":
         return await call.message.answer(f"<code>{escape(sub['sub_url'])}</code>", protect_content=True)
-    if action == "how":
-        if extra:
-            label, instr = GUIDES[extra[0]]
-            return await screen(
-                call,
-                f"📖 <b>{label}</b>\n\n1. Скопируйте ссылку из карточки подписки.\n2. {instr}\n3. Выберите сервер, подключитесь и откройте сайт для проверки.\n\nНе передавайте ссылку другим людям.",
-                [[btn("Другая платформа", "how:" + sid)], back],
-            )
-        return await screen(
-            call,
-            "📖 <b>Выберите устройство</b>",
-            [[btn(v[0], f"how:{sid}:{k}")] for k, v in GUIDES.items()] + [back],
-        )
-    if action == "autoset":
-        key = extra[0]
-        if uid in PROCESSING_USERS:
-            return await call.message.answer("Дождитесь завершения операции.")
-        if key == "off":
-            change(
-                "UPDATE subscriptions SET auto_key=NULL,auto_limit=NULL,auto_days=NULL WHERE id=? AND user_id=?",
-                (sid, uid),
-            )
-        else:
-            t = TARIFFS[key]
-            if extra[1:] != [str(t["price"]), str(t["days"])] or not _is_sub_active(sub["sub_end"]):
-                return await call.message.answer("Параметры изменились или срок истёк. Откройте подписку заново.")
-            change(
-                "UPDATE subscriptions SET auto_key=?,auto_limit=?,auto_days=?,auto_last=NULL WHERE id=? AND user_id=?",
-                (key, t["price"], t["days"], sid, uid),
-            )
-        return await cb_sub_view(call, int(sid))
-    if not _is_sub_active(sub["sub_end"]) and not sub["auto_key"]:
-        return await screen(call, "Продлите подписку перед включением автопродления.", [back])
-    if extra:
-        key = extra[0]
-        t = TARIFFS[key]
-        return await screen(
-            call,
-            f"🔄 При каждом окончании срока бот продлит подписку на {t['days']} дн. и спишет с внутреннего баланса не более {t['price']} ₽. При нехватке средств списания не будет. Отключить можно здесь.",
-            [
-                [btn(f"Включить · до {t['price']} ₽", f"autoset:{sid}:{key}:{t['price']}:{t['days']}")],
-                [btn("Назад", f"auto:{sid}")],
-            ],
-        )
-    rows = []
-    text = "🔄 <b>Автопродление</b>\nТолько с внутреннего баланса. Выберите период."
-    if sub["auto_key"]:
-        text += f"\nВключено · {sub['auto_days']} дн. · до {sub['auto_limit']} ₽"
-        rows.append([btn("Отключить", f"autoset:{sid}:off")])
-    rows.extend([[btn(f"{t['title']} · до {t['price']} ₽", f"auto:{sid}:{key}")] for key, t in TARIFFS.items()])
-    await screen(call, text, rows + [back])
+    # Old keyboards cannot activate autopay or reopen removed instructions.
+    if action in ("auto","autoset"):
+        change("UPDATE subscriptions SET auto_key=NULL,auto_limit=NULL,auto_days=NULL,auto_last=NULL WHERE id=? AND user_id=?",(sid,uid))
+    return await cb_sub_view(call,int(sid))
 
 
 async def renew_due(bot):
-    now = utcnow()
-    if get_setting("maintenance_mode") == "1":
-        return
-    for s in many(
-        "SELECT * FROM subscriptions WHERE auto_key IS NOT NULL AND sub_end<=? AND auto_last IS NOT sub_end",
-        (now.isoformat(),),
-    ):
-        uid, sid, key = s["user_id"], s["id"], s["auto_key"]
-        if uid in PROCESSING_USERS or blocked(uid):
-            continue
-        if not change(
-            "UPDATE subscriptions SET auto_last=sub_end WHERE id=? AND auto_key=? AND sub_end=? AND auto_last IS NOT sub_end",
-            (sid, key, s["sub_end"]),
-        ):
-            continue
-        PROCESSING_USERS.add(uid)
-        try:
-            t = TARIFFS.get(key)
-            if (
-                not t
-                or t["price"] > s["auto_limit"]
-                or t["days"] != s["auto_days"]
-                or parse_date(s["sub_end"]) < now - timedelta(hours=24)
-            ):
-                error = "Условия изменились или прошло больше суток."
-            elif one(
-                "SELECT 1 FROM quotes WHERE sub_id=? AND state IN ('invoice','funded','reserved') AND until>?",
-                (sid, now.isoformat()),
-            ):
-                error = "Уже есть счёт на продление."
-            else:
-                token = make_quote(uid, "renew", sid, key, get_tariff_price(t["price"], uid)[0])
-                q, error = reserve(uid, token)
-                if q:
-                    await run_order(bot, q)
-                    continue
-            change("UPDATE subscriptions SET auto_key=NULL WHERE id=?", (sid,))
-            await tell(
-                bot,
-                uid,
-                "Автопродление отключено. " + error,
-                reply_markup=keyboard([[btn("Продлить вручную", f"sub_renew:{sid}")]]),
-            )
-        finally:
-            PROCESSING_USERS.discard(uid)
+    # Automatic charges disabled; manual renewal remains available.
+    return
 
 
 async def renewal_loop(bot):
@@ -4282,7 +4407,7 @@ async def admin_extra(call: CallbackQuery, state: FSMContext):
             call,
             "🏷 <b>Редактор тарифов</b>",
             [
-                [btn(f"{t['title']} · {t['price']} ₽ · {t['devices']} устр.", "x:edit:" + k)]
+                [btn(f"{t['days']} дней · {t['price']} ₽", "x:edit:" + k)]
                 for k, t in TARIFFS.items()
             ]
             + [back],
@@ -4293,7 +4418,7 @@ async def admin_extra(call: CallbackQuery, state: FSMContext):
         t = TARIFFS[args[0]]
         return await screen(
             call,
-            f"Введите цену, число дней и лимит устройств через пробел.\n<code>{t['price']} {t['days']} {t['devices']}</code>\nИзменение применяется к новым заказам.",
+            f"Тариф {t['days']} дней · 3 устройства · 30 ГБ БС.\nВведите новую цену в рублях. Сейчас: <code>{t['price']}</code>\nИзменение применяется к новым заказам.",
             [back],
         )
     if key == "report":
@@ -4349,17 +4474,18 @@ async def edit_plan(message: Message, state: FSMContext):
     if not is_admin(uid):
         return
     try:
-        price, days, devices = map(int, message.text.split())
-        if not (3 <= price <= 25000 and 1 <= days <= 3650 and 1 <= devices <= 100):
+        price = int(message.text.strip())
+        if not (3 <= price <= 25000):
             raise ValueError
     except ValueError:
-        return await message.answer("Цена 3–25 000 ₽, дни 1–3650, устройства 1–100.")
+        return await message.answer("Введите цену целым числом от 3 до 25 000 ₽.")
     key = (await state.get_data())["item"]
-    t = dict(TARIFFS[key], price=price, days=days, devices=devices)
-    t["title"] = DEFAULT_TARIFFS[key]["title"] if days == DEFAULT_TARIFFS[key]["days"] else f"{days} дн."
+    if key not in DEFAULT_TARIFFS:
+        return await message.answer("Тариф больше не доступен.")
+    t = dict(DEFAULT_TARIFFS[key],price=price)
     change("INSERT OR REPLACE INTO tariffs VALUES(?,?)", (key, json.dumps(t)))
     TARIFFS[key] = t
-    audit(uid, f"Тариф {key} · {price} ₽ · {days} дн. · {devices} устр.")
+    audit(uid, f"Тариф {key} · {price} ₽ · {t['days']} дн. · 3 устр.")
     await state.clear()
     await message.answer("✅ Тариф сохранён.", reply_markup=back_kb("x:prices"))
 
@@ -5208,7 +5334,7 @@ async def cb_adm_u_rem_sub_exec(call: CallbackQuery):
         return await call.message.answer("Пользователь выполняет операцию. Повторите позже.")
     PROCESSING_USERS.add(uid)
     try:
-        if not await h1_delete_or_disable_client(sub["panel_name"]):
+        if not await h1_delete_or_disable_client(sub["panel_name"], sub["vpn_uuid"]):
             await call.message.answer("⚠️ Отключение не подтверждено. Запись сохранена, повторите позже.")
             await alert(call.bot, "error", uid, "Не подтверждено отключение подписки")
             return
