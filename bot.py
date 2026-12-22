@@ -933,6 +933,139 @@ def _fmt_gb(val_bytes_or_gb) -> float:
         return 0.0
 
 
+def h1_fed_list(data, key):
+    """Normalize documented API list shapes without hiding API errors."""
+    if isinstance(data, list):
+        return data
+    if not isinstance(data, dict) or data.get("ok") is False:
+        raise ValueError(f"Нет списка {key}")
+    if isinstance(data.get(key), list):
+        return data[key]
+    nested = data.get("data")
+    if isinstance(nested, (dict, list)):
+        return h1_fed_list(nested, key)
+    raise ValueError(f"Нет списка {key}")
+
+
+def h1_fed_client(data):
+    if not isinstance(data, dict) or data.get("ok") is False:
+        return None
+    if isinstance(data.get("client"), dict):
+        return data["client"]
+    if isinstance(data.get("data"), dict):
+        return h1_fed_client(data["data"])
+    return data if isinstance(data.get("uuid"), str) else None
+
+
+def h1_fed_same_client(data, client_uuid):
+    client = h1_fed_client(data)
+    try:
+        return bool(client and uuid.UUID(str(client.get("uuid"))) == uuid.UUID(client_uuid))
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def h1_fed_get_id(entry, *fields):
+    if not isinstance(entry, dict):
+        raise ValueError("Неизвестный формат записи панели")
+    for key in fields:
+        value = entry.get(key)
+        if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
+            value = str(value)
+            if len(value) > 160 or any(c.isspace() or c in "/?#\\" for c in value) or value in {".", ".."}:
+                raise ValueError("Некорректный ID панели")
+            return value
+    raise ValueError("Панель не вернула ID")
+
+
+def h1_fed_active_inbounds(data):
+    result = []
+    for item in h1_fed_list(data, "inbounds"):
+        if not isinstance(item, dict):
+            raise ValueError("Неизвестный формат инбаунда")
+        flags = [item.get(k) for k in ("enable", "enabled", "is_enabled", "active", "status")]
+        if any(v is False or v == 0 or isinstance(v, str) and v.lower() in {"0", "false", "off", "disabled", "inactive", "stopped", "выкл"} for v in flags):
+            continue
+        inbound_id = h1_fed_get_id(item, "id", "inbound_id", "uuid")
+        if inbound_id not in result:
+            result.append(inbound_id)
+    return result
+
+
+async def h1_fed_request(session, method, url, headers, payload=None):
+    try:
+        options = {"headers": headers, "timeout": 15, "allow_redirects": False}
+        if payload is not None:
+            options["json"] = payload
+        async with session.request(method, url, **options) as response:
+            try:
+                data = await response.json(content_type=None)
+            except Exception:
+                data = None
+            return response.status, data
+    except Exception as exc:
+        logging.warning("H1 federation request %s: %s", method, type(exc).__name__)
+        return 0, None
+
+
+async def h1_fed_targets(session, headers):
+    """Primary and all linked locations, with each location's own enabled inbound IDs."""
+    base = PANEL_URL.rstrip("/")
+    status, data = await h1_fed_request(session, "GET", base + "/fed/lagg", headers)
+    if status != 200:
+        raise RuntimeError("Не удалось получить связку серверов")
+    nodes = h1_fed_list(data, "nodes")
+    bases = [base]
+    seen = set()
+    for node in nodes:
+        if not isinstance(node, dict):
+            raise ValueError("Неизвестный формат локации")
+        # The primary panel is already handled directly. Do not duplicate it.
+        if any(node.get(k) is True for k in ("local", "is_local", "self", "is_self")) or str(node.get("role", "")).lower() in ("local", "self"):
+            continue
+        node_id = h1_fed_get_id(node, "node_id", "id")
+        if node_id.lower() in ("local", "self", "primary", "master") or node_id in seen:
+            continue
+        seen.add(node_id)
+        bases.append(base + "/fed/lproxy/" + quote(node_id, safe=""))
+    # Preflight every location BEFORE provisioning any client. Failure cannot silently
+    # turn a multi-location purchase into a single-location subscription.
+    responses = await asyncio.gather(*(h1_fed_request(session, "GET", url + "/inbounds", headers) for url in bases))
+    targets = []
+    for url, (code, body) in zip(bases, responses):
+        if code != 200:
+            raise RuntimeError("Не удалось получить инбаунды одной из локаций")
+        targets.append((url, h1_fed_active_inbounds(body)))
+    return targets
+
+
+async def h1_fed_rollback(session, headers, attempted, panel_name, client_uuid):
+    """Remove only records proven to belong to this failed issuance."""
+    safe_name = quote(panel_name, safe="")
+    clean = True
+    for url in reversed(attempted):
+        endpoint = url + "/clients/" + safe_name
+        status, data = await h1_fed_request(session, "GET", endpoint, headers)
+        if status == 404:
+            continue
+        if status != 200:
+            clean = False
+            continue
+        if not h1_fed_same_client(data, client_uuid):
+            # Never delete a record with another UUID.
+            if not h1_fed_client(data):
+                clean = False
+            continue
+        code, result = await h1_fed_request(session, "DELETE", endpoint, headers)
+        if code not in (200, 204, 404) or isinstance(result, dict) and result.get("ok") is False:
+            clean = False
+        else:
+            check, check_data = await h1_fed_request(session, "GET", endpoint, headers)
+            if check != 404 and not (check == 200 and h1_fed_client(check_data) and not h1_fed_same_client(check_data, client_uuid)):
+                clean = False
+    return clean
+
+
 async def h1_create_client(
     user_id: int,
     days: int,
@@ -943,49 +1076,79 @@ async def h1_create_client(
     idx = len(existing) + 1
     panel_name = f"tg_{user_id}_{idx}_{uuid.uuid4().hex[:4]}" if idx > 1 else f"tg_{user_id}"
     client_uuid = str(uuid.uuid4())
-
     headers = {
         "Authorization": f"Bearer {PANEL_API_KEY}",
         "Content-Type": "application/json",
         "Accept": "application/json",
     }
     expire_ts = unix_utc(utcnow() + timedelta(days=days))
+    # The expiry and UUID are identical on every server. These are documented H1
+    # API names, not the differently named fields of the legacy 3x-ui API.
     payload = {
         "name": panel_name,
         "uuid": client_uuid,
         "days": days,
-        "expire": expire_ts,
+        "expires_at": expire_ts,
         "device_limit": device_limit,
-        "traffic_limit": traffic_limit_gb,
-        "enable": True,
+        "traffic_limit_gb": traffic_limit_gb,
+        "manual": True,
+        "channels": ["main", "reality", "bs", "wscdn"],
     }
-
+    attempted = []
+    safe_name = quote(panel_name, safe="")
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.post(f"{PANEL_URL}/create", json=payload, headers=headers, timeout=15) as resp:
-                if resp.status in (200, 201):
-                    data = await resp.json()
-                    c_obj = data.get("client") or data.get("data") or data
-                    sub_url = (
-                        c_obj.get("subscription_url")
-                        or c_obj.get("sub_url")
-                        or data.get("subscription_url")
-                        or data.get("sub_url")
-                        or data.get("url")
-                    )
-                    real_name = c_obj.get("name") or panel_name
-                    real_uuid = c_obj.get("uuid") or client_uuid
-                    if isinstance(sub_url, str) and https_url(sub_url):
-                        return True, sub_url, real_uuid, real_name
-                    return (
-                        False,
-                        "Панель не вернула рабочий адрес подписки. Обратитесь в поддержку.",
-                        real_uuid,
-                        real_name,
-                    )
-                return False, f"Ошибка панели (HTTP {resp.status})", client_uuid, panel_name
-    except Exception as e:
-        logging.warning("Panel create: %s", type(e).__name__)
+            try:
+                targets = await h1_fed_targets(session, headers)
+                # Avoid overwriting a pre-existing account with a different UUID.
+                checks = await asyncio.gather(*(h1_fed_request(session, "GET", url + "/clients/" + safe_name, headers) for url, _ in targets))
+                for status, data in checks:
+                    if status == 404:
+                        continue
+                    if status == 200 and h1_fed_same_client(data, client_uuid):
+                        continue
+                    raise RuntimeError("Имя клиента уже занято или одна из локаций недоступна")
+                for url, inbound_ids in targets:
+                    endpoint = url + "/clients/" + safe_name
+                    attempted.append(url)
+                    status, data = await h1_fed_request(session, "POST", url + "/create", headers, {**payload, "inbound_ids": inbound_ids})
+                    # Even after timeout/conflict, check the exact UUID before deciding
+                    # whether creation succeeded. Never adopt another person's record.
+                    verify_status, verify_data = await h1_fed_request(session, "GET", endpoint, headers)
+                    if verify_status != 200 or not h1_fed_same_client(verify_data, client_uuid):
+                        raise RuntimeError(f"Локация не подтвердила выдачу (HTTP {status})")
+                    verified_client = h1_fed_client(verify_data)
+                    membership = verified_client.get("inbound_ids")
+                    missing = isinstance(membership, list) and all(isinstance(x, (str, int)) for x in membership) and not set(inbound_ids).issubset({str(x) for x in membership})
+                    if missing or status not in (200, 201) or isinstance(data, dict) and data.get("ok") is False:
+                        # A conflicting/ambiguous result can be a federation replication.
+                        # PATCH only this verified UUID's local inbound membership.
+                        patch_status, patch_data = await h1_fed_request(session, "PATCH", endpoint, headers, {"inbound_ids": inbound_ids, "channels": payload["channels"]})
+                        if patch_status not in (200, 201, 204) or isinstance(patch_data, dict) and patch_data.get("ok") is False:
+                            raise RuntimeError("Не удалось подтвердить подключения на локации")
+                        check_code, check_data = await h1_fed_request(session, "GET", endpoint, headers)
+                        if check_code != 200 or not h1_fed_same_client(check_data, client_uuid):
+                            raise RuntimeError("Локация не подтвердила клиента после настройки")
+                        membership = h1_fed_client(check_data).get("inbound_ids")
+                        if isinstance(membership, list) and all(isinstance(x, (str, int)) for x in membership) and not set(inbound_ids).issubset({str(x) for x in membership}):
+                            raise RuntimeError("Не все инбаунды добавлены")
+                # Read the single aggregated URL only AFTER all locations succeeded.
+                final_status, final_data = await h1_fed_request(session, "GET", targets[0][0] + "/clients/" + safe_name, headers)
+                if final_status != 200 or not h1_fed_same_client(final_data, client_uuid):
+                    raise RuntimeError("Основная панель не подтвердила подписку")
+                c_obj = h1_fed_client(final_data)
+                sub_url = c_obj.get("sub_url") or c_obj.get("subscription_url") or final_data.get("sub_url") or final_data.get("subscription_url")
+                if not isinstance(sub_url, str) or not https_url(sub_url):
+                    raise RuntimeError("Основная панель не вернула рабочий адрес подписки")
+                return True, sub_url, client_uuid, panel_name
+            except Exception as exc:
+                logging.warning("H1 federation provisioning failed: %s", type(exc).__name__)
+                if attempted and not await h1_fed_rollback(session, headers, attempted, panel_name, client_uuid):
+                    logging.error("H1 federation: не подтверждён откат частичной выдачи для %s", panel_name)
+                    return False, "Не все локации подтвердили выдачу. Обратитесь в поддержку для проверки подписки.", client_uuid, panel_name
+                return False, "Не удалось выдать подписку на всех локациях. Попробуйте позже.", client_uuid, panel_name
+    except Exception as exc:
+        logging.warning("H1 federation session: %s", type(exc).__name__)
         return False, "Нет связи с панелью.", client_uuid, panel_name
 
 
