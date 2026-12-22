@@ -1290,7 +1290,7 @@ RP_METHODS = {m.strip().lower() for m in os.getenv("ROLLYPAY_METHODS", "sbp,cryp
 if "card" in RP_METHODS:
     RP_METHODS.discard("card")
     RP_METHODS.add("sbp")
-RP_TEST = os.getenv("ROLLYPAY_TEST", "1").strip() != "0"
+RP_TEST = os.getenv("ROLLYPAY_TEST", "0").strip() != "0"
 RP_PATH = "/webhooks/rollypay"
 RP_ENDPOINT = "https://rollypay.io/api/v1/payments"
 RP_ACTIVE = ("creating", "created", "processing")
@@ -1567,6 +1567,8 @@ async def rp_start():
     except Exception:
         await runner.cleanup()
         raise
+    if rp_ready() and not RP_TEST:
+        logging.info("RollyPay — реальные платежи")
     logging.info("RollyPay: порт %d, путь %s", port, RP_PATH)
     return runner
 
