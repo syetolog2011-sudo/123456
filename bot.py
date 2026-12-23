@@ -126,6 +126,8 @@ INITIAL_ADMINS = {OWNER_ID}
 TRIAL_DAYS = 3
 TRIAL_DEVICES = 3
 TRIAL_GB = 10
+TRIAL_LTE_MB = 500
+TRIAL_LTE_GB = TRIAL_LTE_MB / 1024
 
 # Тарифы при покупке и продлении подписки (0 ГБ = безлимит)
 TARIFFS = {
@@ -920,7 +922,7 @@ def save_new_subscription(
             ),
         )
         sub_id = cur.lastrowid
-        conn.execute("UPDATE subscriptions SET kind=?,bs_limit_gb=? WHERE id=?", ("trial" if mark_trial else source, 0 if mark_trial or source in ("ref_day","promosub","gift") else bs_limit_gb, sub_id))
+        conn.execute("UPDATE subscriptions SET kind=?,bs_limit_gb=? WHERE id=?", ("trial" if mark_trial else source, (bs_limit_gb or 0) if mark_trial else (0 if source in ("ref_day","promosub","gift") else bs_limit_gb), sub_id))
         conn.execute("UPDATE users SET had_sub=1 WHERE user_id=?", (user_id,))
         conn.execute("DELETE FROM offers WHERE user_id=?", (user_id,))
         if source != "paid":
@@ -1134,8 +1136,11 @@ async def h1_create_client(
     traffic_limit_gb: int,
     *,
     allow_bs: bool = False,
+    trial_lte: bool = False,
 ) -> tuple[bool, str, str, str]:
-    allow_bs = bool(allow_bs and days >= 30)
+    trial_lte = bool(trial_lte and days == TRIAL_DAYS)
+    allow_bs = bool(trial_lte or (allow_bs and days >= 30))
+    lte_quota_gb = TRIAL_LTE_GB if trial_lte else BS_INCLUDED_GB
     existing = get_user_subscriptions(user_id)
     idx = len(existing) + 1
     # Never reuse the first subscription name after a revocation. A previous
@@ -1198,7 +1203,7 @@ async def h1_create_client(
                     attempted.append(url)
                     status, data = await h1_fed_request(session, "POST", url + "/create", headers, {
                         **payload, "inbound_ids": inbound_ids,
-                        **({"bs_limit_gb": BS_INCLUDED_GB} if allow_bs and location_no == 1 else {}),
+                        **({"bs_limit_gb": lte_quota_gb} if allow_bs and location_no == 1 else {}),
                     })
                     # Even after timeout/conflict, check the exact UUID before deciding
                     # whether creation succeeded. Never adopt another person's record.
@@ -1230,12 +1235,12 @@ async def h1_create_client(
                     raise RuntimeError("Основная панель не подтвердила подписку")
                 c_obj = h1_fed_client(final_data)
                 # The primary panel is authoritative for the aggregate BS quota.
-                if allow_bs and panel_bs_limit(c_obj) != BS_INCLUDED_GB:
+                if allow_bs and panel_bs_limit(c_obj) != lte_quota_gb:
                     # A replication conflict or default quota may have changed it.
                     # Only use the dedicated endpoint, never PATCH a BS limit.
                     if panel_bs_limit(c_obj) is None:
                         raise RuntimeError("В H1 не включён отдельный учёт трафика LTE")
-                    if not await h1_set_bs_limit(session,headers,targets[0][0]+"/clients/"+safe_name,client_uuid,BS_INCLUDED_GB):
+                    if not await h1_set_bs_limit(session,headers,targets[0][0]+"/clients/"+safe_name,client_uuid,lte_quota_gb):
                         raise RuntimeError("Панель не подтвердила лимит LTE")
                 sub_url = c_obj.get("sub_url") or c_obj.get("subscription_url") or final_data.get("sub_url") or final_data.get("subscription_url")
                 if not isinstance(sub_url, str) or not https_url(sub_url):
@@ -2649,7 +2654,7 @@ async def cb_trial_menu(call: CallbackQuery):
         f"• Срок действия: <b>{TRIAL_DAYS} дня</b>\n"
         f"• Трафик: <b>{TRIAL_GB} ГБ</b>\n"
         f"• Лимит устройств: <b>{TRIAL_DEVICES}</b>\n"
-        "• LTE-подписка: не включена\n"
+        f"• LTE-подписка: <b>{TRIAL_LTE_MB} МБ</b>\n"
         f"• Стоимость: <b>Бесплатно (0₽)</b>\n\n"
         f"Нажмите кнопку ниже для активации:",
         reply_markup=kb,
@@ -2685,6 +2690,7 @@ async def cb_get_trial(call: CallbackQuery):
             days=TRIAL_DAYS,
             device_limit=TRIAL_DEVICES,
             traffic_limit_gb=TRIAL_GB,
+            trial_lte=True,
         )
         if not ok:
             incident(uid, "Ошибка выдачи пробной подписки")
@@ -2701,6 +2707,7 @@ async def cb_get_trial(call: CallbackQuery):
             device_limit=TRIAL_DEVICES,
             traffic_limit_gb=TRIAL_GB,
             mark_trial=True,
+            bs_limit_gb=TRIAL_LTE_GB,
         )
 
         await alert(call.bot, "trial", uid, "Активирован пробный период")
@@ -2710,7 +2717,7 @@ async def cb_get_trial(call: CallbackQuery):
             pass
 
         await call.message.answer(
-            f"<blockquote>✅ Подписка на {TRIAL_DAYS} дн. создана!\n💰 Списано: 0₽</blockquote>",
+            f"<blockquote>✅ Подписка на {TRIAL_DAYS} дн. создана!\n📶 LTE-подписка: {TRIAL_LTE_MB} МБ\n💰 Списано: 0₽</blockquote>",
             reply_markup=await post_purchase_kb(res_or_err, sub["id"]),
         )
     finally:
@@ -3471,6 +3478,13 @@ async def cb_sub_view(call: CallbackQuery, sub_id=None):
     used_bs = panel_bs_used(info)
     if paid_bs and used_bs is not None:
         bs_text = f"{max(0,bs_limit-used_bs):.2f} ГБ из {bs_limit:g} ГБ"
+    if sub["kind"] == "trial" and (sub.get("bs_limit_gb") or 0) > 0:
+        # Show small trial allowances in MB; the panel is authoritative for usage.
+        trial_limit = sub["bs_limit_gb"] * 1024
+        if bs_limit is not None and bs_limit > 0 and used_bs is not None:
+            bs_text = f"{max(0, (bs_limit-used_bs)*1024):.1f} МБ из {bs_limit*1024:g} МБ"
+        else:
+            bs_text = f"{trial_limit:g} МБ (остаток не подтверждён)"
     rows.append([InlineKeyboardButton(text="🔄 Продлить подписку", callback_data=f"sub_renew:{sub_id}")])
     rows.append([InlineKeyboardButton(text="↩️ Назад", callback_data="my_subs")])
 
