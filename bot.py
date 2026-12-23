@@ -145,9 +145,9 @@ BS_PRICE_PER_GB = 4
 # H1 panel API: bs_limit_gb on POST /create or POST /clients/{name}/h1cli.
 # GET returns aggregate bs_used_bytes and bs_limit_bytes on the primary panel.
 GIB = 1024**3
-PAID_DESCRIPTION = "• Обычные серверы: безлимитный трафик\n• 3 устройства\n• Белые списки: 30 ГБ\n• Дополнительные БС: 4 ₽/ГБ"
+PAID_DESCRIPTION = "• Обычные серверы: безлимитный трафик\n• 3 устройства\n• LTE-подписка: 30 ГБ\n• Доп. трафик LTE-подписки: 4 ₽/ГБ"
 ADD_GB_PACKS = {
-    f"bs_{n}": {"label": f"+{n} ГБ БС — {n * BS_PRICE_PER_GB} ₽", "gb": n, "price": n*BS_PRICE_PER_GB}
+    f"bs_{n}": {"label": f"+{n} ГБ LTE — {n * BS_PRICE_PER_GB} ₽", "gb": n, "price": n*BS_PRICE_PER_GB}
     for n in (1, 5, 10, 25, 50)
 }
 
@@ -523,8 +523,16 @@ def keyboard(rows):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def screen(call, text, rows):
+async def replace_menu_screen(message, image_key, text, reply_markup):
+    await send_screen(message, image_key, text, reply_markup=reply_markup)
+    with suppress(TelegramBadRequest):
+        await message.delete()
+
+
+async def screen(call, text, rows, image_key=None):
     kb = keyboard(rows)
+    if image_key:
+        return await replace_menu_screen(call.message, image_key, text, kb)
     if not call.message.photo:
         try:
             return await call.message.edit_text(text, reply_markup=kb)
@@ -535,6 +543,22 @@ async def screen(call, text, rows):
         with suppress(TelegramBadRequest):
             await call.message.delete()
     return await call.message.answer(text, reply_markup=kb)
+
+
+async def tell_purchase(bot, uid, text, reply_markup):
+    class PurchaseMessage:
+        async def answer_photo(self, **kwargs):
+            return await bot.send_photo(chat_id=uid, **kwargs)
+
+        async def answer(self, text, **kwargs):
+            return await bot.send_message(chat_id=uid, text=text, **kwargs)
+
+    try:
+        await send_screen(PurchaseMessage(), "buy", text, reply_markup=reply_markup)
+    except Exception as exc:
+        logging.warning("Не доставлено подтверждение покупки %s: %s", uid, type(exc).__name__)
+        return False
+    return True
 
 
 async def tell(bot, uid, text, **kwargs):
@@ -1210,9 +1234,9 @@ async def h1_create_client(
                     # A replication conflict or default quota may have changed it.
                     # Only use the dedicated endpoint, never PATCH a BS limit.
                     if panel_bs_limit(c_obj) is None:
-                        raise RuntimeError("В H1 не включён отдельный учёт трафика БС")
+                        raise RuntimeError("В H1 не включён отдельный учёт трафика LTE")
                     if not await h1_set_bs_limit(session,headers,targets[0][0]+"/clients/"+safe_name,client_uuid,BS_INCLUDED_GB):
-                        raise RuntimeError("Панель не подтвердила лимит БС")
+                        raise RuntimeError("Панель не подтвердила лимит LTE")
                 sub_url = c_obj.get("sub_url") or c_obj.get("subscription_url") or final_data.get("sub_url") or final_data.get("subscription_url")
                 if not isinstance(sub_url, str) or not https_url(sub_url):
                     raise RuntimeError("Основная панель не вернула рабочий адрес подписки")
@@ -1278,7 +1302,7 @@ async def h1_paid_update(sub, end, devices, gb, bs_limit, enable_membership=Fals
             return False
         # Apply the quota BEFORE adding BS membership, to avoid unlimited access.
         if not await h1_set_bs_limit(session,headers,primary,sub["vpn_uuid"],bs_limit):
-            raise RuntimeError("Не подтверждён лимит БС после h1cli")
+            raise RuntimeError("Не подтверждён лимит LTE после h1cli")
         if enable_membership:
             for base, ids in targets:
                 endpoint = base+"/clients/"+name
@@ -1300,7 +1324,7 @@ async def h1_paid_update(sub, end, devices, gb, bs_limit, enable_membership=Fals
                     raise RuntimeError("Не подтверждены срок/лимиты при продлении")
             code, check = await h1_fed_request(session,"GET",primary,headers)
             if code != 200 or not h1_fed_same_client(check,sub["vpn_uuid"]) or panel_bs_limit(h1_fed_client(check))!=bs_limit:
-                raise RuntimeError("Не подтверждён итоговый лимит БС")
+                raise RuntimeError("Не подтверждён итоговый лимит LTE")
     return True
 
 
@@ -1913,16 +1937,20 @@ async def rp_show(message, row):
         extra = "Оплата через СБП в приложении банка. Вводить номер карты не нужно.\n" + extra
     if row["sandbox"]:
         extra = "ТЕСТ. Деньги и подписка не начисляются."
-    await message.answer(
-        f"🧾 <b>{'Покупка' if row['token'] else 'Пополнение'} · {row['rub']} ₽</b>\n{extra}",
-        reply_markup=keyboard(
+    text = (
+        f"🧾 <b>{'Покупка' if row['token'] else 'Пополнение'} · {row['rub']} ₽</b>\n{extra}"
+    )
+    kb = keyboard(
             [
                 [InlineKeyboardButton(text=METHOD_NAMES[row["method"]] + f" · {row['rub']} ₽", url=row["link"])],
                 [btn("Проверить оплату", "rp:" + row["oid"])],
                 [btn("↩️ В меню", "main_menu")],
             ]
-        ),
     )
+    if row["token"]:
+        await send_screen(message, "buy", text, reply_markup=kb)
+    else:
+        await message.answer(text, reply_markup=kb)
 
 
 async def rp_create(message, uid, amount, method, token=None):
@@ -2114,7 +2142,11 @@ async def invoice_screen(message, tid, url, amount, method, token):
         if token
         else "После подтверждения деньги зачислятся на баланс."
     )
-    await message.answer(f"🧾 <b>Счёт на {amount} ₽</b>\n{text}", reply_markup=keyboard(rows))
+    caption = f"🧾 <b>Счёт на {amount} ₽</b>\n{text}"
+    if token:
+        await send_screen(message, "buy", caption, reply_markup=keyboard(rows))
+    else:
+        await message.answer(caption, reply_markup=keyboard(rows))
 
 
 @router.callback_query(F.data.startswith("via:"))
@@ -2150,7 +2182,8 @@ async def direct_invoice(call: CallbackQuery):
         ref = uuid.uuid4().hex[:12]
         change("INSERT INTO requests VALUES(?,?,?,?,?)", (ref, uid, method, amount, utcnow().isoformat()))
         await alert(call.bot, "money", uid, f"Заявка {method} #{ref} на {amount} ₽. Требуется сверка.")
-        return await call.message.answer(
+        return await send_screen(
+            call.message, "buy",
             f"Заявка #{ref} · {amount} ₽. После оплаты отправьте номер в @Terriervpnhelp. "
             "После ручного пополнения вернитесь к заказу и оплатите с баланса.",
             reply_markup=keyboard(
@@ -2616,7 +2649,7 @@ async def cb_trial_menu(call: CallbackQuery):
         f"• Срок действия: <b>{TRIAL_DAYS} дня</b>\n"
         f"• Трафик: <b>{TRIAL_GB} ГБ</b>\n"
         f"• Лимит устройств: <b>{TRIAL_DEVICES}</b>\n"
-        "• Белые списки: не включены\n"
+        "• LTE-подписка: не включена\n"
         f"• Стоимость: <b>Бесплатно (0₽)</b>\n\n"
         f"Нажмите кнопку ниже для активации:",
         reply_markup=kb,
@@ -2730,7 +2763,7 @@ async def plans(call: CallbackQuery):
     )
     if disc:
         txt += f"\n🏷 Скидка {disc}% уже учтена."
-    await screen(call, txt + f"\nБаланс {get_user(uid)['balance']:.2f} ₽", rows)
+    await screen(call, txt + f"\nБаланс {get_user(uid)['balance']:.2f} ₽", rows, image_key="buy")
 
 
 @router.callback_query(
@@ -2765,6 +2798,7 @@ async def checkout(call: CallbackQuery):
         f"🧾 <b>{title}</b>\n{t['title']} · {t['days']} дн.\n\n{PAID_DESCRIPTION}\n\n"
         f"К оплате <b>{q['price']} ₽</b>\n\nВыберите способ оплаты.",
         rows,
+        image_key="buy",
     )
 
 
@@ -2801,7 +2835,15 @@ def current_quote(q):
     if q["kind"] == "present":
         return False
     t = TARIFFS.get(q["item"]) or ADD_DEVICES_PACKS.get(q["item"]) or ADD_GB_PACKS.get(q["item"])
-    if not t or not q["params"] or t != snapshot(q):
+    if not t or not q["params"]:
+        return False
+    saved = snapshot(q)
+    if q["kind"] == "gb" and q["item"].startswith("bs_"):
+        # A renamed LTE button is not a changed purchase. Compare every field
+        # except the presentation-only label, retaining price and quota checks.
+        if {k:v for k,v in t.items() if k != "label"} != {k:v for k,v in saved.items() if k != "label"}:
+            return False
+    elif t != saved:
         return False
     if q["item"] in TARIFFS and get_tariff_price(t["price"], q["user_id"])[0] != q["price"]:
         return False
@@ -2860,7 +2902,7 @@ def reserve(uid, token):
             if kind != "renew" and not _is_sub_active(sub["sub_end"]):
                 return None, "Сначала продлите подписку."
             if kind == "gb" and (sub["kind"] not in ("paid","claimed","legacy") or sub.get("bs_limit_gb")==0):
-                return None, "Докупка БС доступна только для платной подписки с подтверждённым лимитом."
+                return None, "Докупка трафика LTE доступна только для платной подписки с подтверждённым лимитом."
         if not db.execute(
             "UPDATE users SET balance=ROUND(balance-?,2) WHERE user_id=? AND balance>=?", (price, uid, price)
         ).rowcount:
@@ -3016,16 +3058,19 @@ async def run_order(bot, q, call=None):
         bought = snapshot(q)
         description = (f"{bought['days']} дн." if "days" in bought else
                        f"+{bought['devices']} устр." if "devices" in bought else
-                       f"+{bought['gb']} ГБ БС")
+                       f"+{bought['gb']} ГБ LTE")
         text = f"✅ {LABELS[q['kind']]} · {description}\n💰 Оплачено {q['price']} ₽"
         kb = await post_purchase_kb(sub["sub_url"], sub["id"])
         if call:
             try:
-                await call.message.edit_text(text, reply_markup=kb)
+                if call.message.photo:
+                    await call.message.edit_caption(caption=text, reply_markup=kb)
+                else:
+                    await replace_menu_screen(call.message, "buy", text, kb)
             except TelegramBadRequest:
-                await tell(bot, uid, text, reply_markup=kb)
+                await send_screen(call.message, "buy", text, reply_markup=kb)
         else:
-            await tell(bot, uid, text, reply_markup=kb)
+            await tell_purchase(bot, uid, text, kb)
     if bonus:
         await tell(bot, ref, f"🎉 Начислено {bonus:.2f} ₽ за оплату друга (15%).")
     await alert(bot, "sale", uid, f"{LABELS[q['kind']]} · {q['price']} ₽")
@@ -3421,8 +3466,8 @@ async def cb_sub_view(call: CallbackQuery, sub_id=None):
     bs_limit = panel_bs_limit(info)
     paid_bs = sub["kind"] in ("paid","claimed","legacy") and sub.get("bs_limit_gb") != 0 and bs_limit is not None and bs_limit > 0
     if paid_bs:
-        rows.append([InlineKeyboardButton(text="📶 Докупить БС (4 ₽/ГБ)", callback_data=f"sub_add_gb:{sub_id}")])
-    bs_text = f"{bs_limit:g} ГБ" if paid_bs else ("не включены" if sub.get("bs_limit_gb")==0 or sub["kind"] in ("trial","ref_day","promosub") else ("без отдельного лимита" if bs_limit == 0 else "нет подтверждённых данных"))
+        rows.append([InlineKeyboardButton(text="📶 Докупить LTE-трафик (4 ₽/ГБ)", callback_data=f"sub_add_gb:{sub_id}")])
+    bs_text = f"{bs_limit:g} ГБ" if paid_bs else ("не включена" if sub.get("bs_limit_gb")==0 or sub["kind"] in ("trial","ref_day","promosub") else ("без отдельного лимита" if bs_limit == 0 else "нет подтверждённых данных"))
     used_bs = panel_bs_used(info)
     if paid_bs and used_bs is not None:
         bs_text = f"{max(0,bs_limit-used_bs):.2f} ГБ из {bs_limit:g} ГБ"
@@ -3434,21 +3479,10 @@ async def cb_sub_view(call: CallbackQuery, sub_id=None):
         f"<blockquote>📅 Действует до: {dt_str}\n"
         f"🖥 Лимит устройств: {dev_limit}\n"
         f"📶 Обычный трафик: {gb_text}\n"
-        f"📶 Белые списки: {bs_text}</blockquote>"
+        f"📶 LTE-подписка: {bs_text}</blockquote>"
     )
 
-    if call.message.photo:
-        try:
-            await call.message.delete()
-        except Exception:
-            pass
-        await call.message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
-        return
-
-    try:
-        await call.message.edit_text(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
-    except Exception:
-        await call.message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await screen(call, text, rows, image_key="my_subs")
 
 
 @router.callback_query(F.data.startswith("sub_qr:"))
@@ -3610,9 +3644,11 @@ async def cb_sub_add_dev(call: CallbackQuery):
         for k, p in ADD_DEVICES_PACKS.items()
     ]
     rows.append([InlineKeyboardButton(text="↩️ Назад", callback_data=f"sub_view:{sub_id}")])
-    await call.message.edit_text(
+    await screen(
+        call,
         "➕ <b>Докупка лимита устройств</b>\nВыберите пакет для увеличения лимита:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        rows,
+        image_key="buy",
     )
 
 
@@ -3624,11 +3660,11 @@ async def cb_sub_add_gb(call: CallbackQuery):
         return
     sub = get_subscription_by_id(sub_id)
     if not sub or sub["kind"] not in ("paid","claimed","legacy") or sub.get("bs_limit_gb")==0 or not _is_sub_active(sub["sub_end"]):
-        await call.answer("Докупка БС доступна для активной платной подписки.",show_alert=True)
+        await call.answer("Докупка трафика LTE доступна для активной платной подписки.",show_alert=True)
         return
     limit = panel_bs_limit(await h1_get_client_info(sub["panel_name"]))
     if limit is None or limit <= 0:
-        await call.answer("Панель не подтвердила лимит БС. Обратитесь в поддержку.",show_alert=True)
+        await call.answer("Панель не подтвердила лимит LTE. Обратитесь в поддержку.",show_alert=True)
         return
 
     rows = [
@@ -3640,9 +3676,11 @@ async def cb_sub_add_gb(call: CallbackQuery):
         for k, p in ADD_GB_PACKS.items()
     ]
     rows.append([InlineKeyboardButton(text="↩️ Назад", callback_data=f"sub_view:{sub_id}")])
-    await call.message.edit_text(
-        "📶 <b>Докупка трафика белых списков</b>\n1 ГБ = 4 ₽. Дополнительный трафик добавляется к текущему лимиту.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    await screen(
+        call,
+        "📶 <b>Докупка трафика LTE-подписки</b>\n1 ГБ = 4 ₽. Дополнительный трафик добавляется к текущему лимиту.",
+        rows,
+        image_key="buy",
     )
 
 
@@ -3664,9 +3702,11 @@ async def cb_sub_renew(call: CallbackQuery):
             ]
         )
     rows.append([InlineKeyboardButton(text="↩️ Назад", callback_data=f"sub_view:{sub_id}")])
-    await call.message.edit_text(
-        "🔄 <b>Продление подписки</b>\nВыберите срок продления.\n\n" + PAID_DESCRIPTION + "\nЛимит устройств не уменьшится; к лимиту БС добавится 30 ГБ.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    await screen(
+        call,
+        "🔄 <b>Продление подписки</b>\nВыберите срок продления.\n\n" + PAID_DESCRIPTION + "\nЛимит устройств не уменьшится; к лимиту LTE добавится 30 ГБ.",
+        rows,
+        image_key="buy",
     )
 
 
@@ -4418,7 +4458,7 @@ async def admin_extra(call: CallbackQuery, state: FSMContext):
         t = TARIFFS[args[0]]
         return await screen(
             call,
-            f"Тариф {t['days']} дней · 3 устройства · 30 ГБ БС.\nВведите новую цену в рублях. Сейчас: <code>{t['price']}</code>\nИзменение применяется к новым заказам.",
+            f"Тариф {t['days']} дней · 3 устройства · LTE-подписка: 30 ГБ.\nВведите новую цену в рублях. Сейчас: <code>{t['price']}</code>\nИзменение применяется к новым заказам.",
             [back],
         )
     if key == "report":
