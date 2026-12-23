@@ -123,7 +123,9 @@ OWNER_ID = 1991878700
 INITIAL_ADMINS = {OWNER_ID}
 
 # Пробная подписка (лимит 10 ГБ)
-TRIAL_DAYS = 3
+TRIAL_DAYS = 2
+REFERRAL_DAYS = 2
+REFERRAL_PERCENT = 25
 TRIAL_DEVICES = 3
 TRIAL_GB = 10
 TRIAL_LTE_MB = 500
@@ -612,13 +614,13 @@ LABELS = {
     "stars": "Stars",
     "sbp": "СБП",
     "promo": "Промокод",
-    "ref": "Реферальные 15%",
+    "ref": "Реферальное начисление",
     "trial": "Пробный период",
     "admin": "Баланс вручную",
     "mass": "Общий бонус",
     "gift": "Выдача админом",
     "extension": "Компенсация",
-    "ref_day": "День за друга",
+    "ref_day": "Дни за друга",
     "removed": "Подписка снята",
 }
 DELAY = timedelta(hours=3)
@@ -1494,6 +1496,67 @@ async def check_channel_subscription(bot: Bot, user_id: int) -> bool:
         return False
 
 
+async def referral_bonus_target(user_id):
+    """Prefer a current paid LTE subscription, not a trial or expired plan."""
+    active = [s for s in get_user_subscriptions(user_id) if _is_sub_active(s["sub_end"])]
+    active.sort(key=lambda s: (parse_date(s["sub_end"]), s["id"]), reverse=True)
+    paid = [s for s in active if s["kind"] in ("paid", "claimed", "legacy")]
+    for sub in paid:
+        if (sub.get("bs_limit_gb") or 0) > 0:
+            return sub, True
+    unverified = False
+    for sub in paid:
+        if sub.get("bs_limit_gb") is not None:
+            continue
+        # Older paid plans may not have a quota stored locally.
+        limit = panel_bs_limit(await h1_get_client_info(sub["panel_name"]))
+        if limit is None:
+            unverified = True
+        elif limit > 0:
+            return sub, True
+    if unverified:
+        raise RuntimeError("Не удалось определить наличие LTE у активной подписки")
+    # The trial can have its own small LTE allowance; never extend it with a
+    # no-LTE referral reward. Reuse an existing ordinary bonus, if possible.
+    for sub in active:
+        if sub["kind"] == "ref_day" and sub.get("bs_limit_gb") == 0:
+            return sub, False
+    return None, False
+
+
+async def h1_extend_referral_subscription(sub, end):
+    """Extend expiry only, preserving existing LTE membership, quota and limits."""
+    headers = {"Authorization": f"Bearer {PANEL_API_KEY}", "Content-Type": "application/json",
+               "Accept": "application/json"}
+    name = quote(sub["panel_name"], safe="")
+    expires = unix_utc(parse_date(end))
+    try:
+        async with aiohttp.ClientSession() as session:
+            bases = await h1_fed_bases(session, headers)
+            endpoints = []
+            for i, base in enumerate(bases):
+                endpoint = base + "/clients/" + name
+                status, body = await h1_fed_request(session, "GET", endpoint, headers)
+                if i > 0 and status == 404:
+                    continue  # Older clients may not exist on a newly added location.
+                if status != 200 or not h1_fed_same_client(body, sub["vpn_uuid"]):
+                    return False
+                current = h1_fed_client(body).get("expires_at")
+                if isinstance(current, int) and current > expires:
+                    return False  # Never shorten a client changed outside the bot.
+                endpoints.append(endpoint)
+            for endpoint in endpoints:
+                await h1_fed_request(session, "PATCH", endpoint, headers, {"expires_at": expires})
+                status, body = await h1_fed_request(session, "GET", endpoint, headers)
+                if (status != 200 or not h1_fed_same_client(body, sub["vpn_uuid"])
+                        or h1_fed_client(body).get("expires_at") != expires):
+                    return False
+            return bool(endpoints)
+    except Exception as exc:
+        logging.warning("H1 referral extension: %s", type(exc).__name__)
+        return False
+
+
 async def process_referral_signup_reward(bot, invited_user_id):
     user = get_user(invited_user_id)
     if not user or user["ref_rewarded"] or not user["referrer_id"]:
@@ -1503,14 +1566,18 @@ async def process_referral_signup_reward(bot, invited_user_id):
         return
     PROCESSING_USERS.add(ref)
     try:
-        sub = next((s for s in get_user_subscriptions(ref) if _is_sub_active(s["sub_end"])), None)
-        if sub:
-            end = (parse_date(sub["sub_end"]) + timedelta(days=1)).isoformat()
-            ok = await h1_patch_client(
-                sub["panel_name"], end, sub["device_limit"], sub["traffic_limit_gb"], add_days=1
-            )
-        else:
-            ok, url, key, name = await h1_create_client(ref, 1, 3, 0)
+        try:
+            sub, with_lte = await referral_bonus_target(ref)
+            if sub:
+                end = (parse_date(sub["sub_end"]) + timedelta(days=REFERRAL_DAYS)).isoformat()
+                ok = await h1_extend_referral_subscription(sub, end)
+            else:
+                ok, url, key, name = await h1_create_client(
+                    ref, REFERRAL_DAYS, TRIAL_DEVICES, 0, allow_bs=False, trial_lte=False
+                )
+        except Exception:
+            logging.exception("Ошибка начисления бонуса за приглашение")
+            ok = False
         if not ok:
             incident(ref, "Бонус за приглашение")
             await alert(bot, "error", ref, "Бонус за друга не выдан. Повтор при следующем запуске приглашённым.")
@@ -1522,13 +1589,22 @@ async def process_referral_signup_reward(bot, invited_user_id):
                 return
             if sub:
                 db.execute("UPDATE subscriptions SET sub_end=? WHERE id=?", (end, sub["id"]))
+                db.execute("UPDATE users SET sub_end=? WHERE user_id=? AND vpn_key=?",
+                           (end, ref, sub["sub_url"]))
                 post(db, ref, 0, "ref_day", sub["id"])
             else:
                 save_new_subscription(
-                    ref, name, key, url, 1, 3, 0, custom_title="🎁 Бонус за друга", source="ref_day", conn=db
+                    ref, name, key, url, REFERRAL_DAYS, TRIAL_DEVICES, 0,
+                    custom_title="🎁 Бонус за друга", source="ref_day", conn=db, bs_limit_gb=0
                 )
+        if with_lte:
+            details = "Ваша подписка с LTE продлена; лимит LTE-трафика не изменён."
+        elif sub:
+            details = "Бонусная подписка без LTE продлена."
+        else:
+            details = "Создана отдельная бонусная подписка без LTE. Откройте «Мои подписки»."
         with suppress(Exception):
-            await bot.send_message(ref, "🎉 За приглашение друга начислен один день подписки!")
+            await bot.send_message(ref, f"🎉 За приглашение друга начислено +{REFERRAL_DAYS} дня!\n{details}")
     finally:
         PROCESSING_USERS.discard(ref)
 
@@ -3028,7 +3104,7 @@ async def fulfill(q):
             db.execute("DELETE FROM offers WHERE user_id=?", (uid,))
             ref = db.execute("SELECT referrer_id FROM users WHERE user_id=?", (uid,)).fetchone()[0]
             if ref and ref != uid and db.execute("SELECT 1 FROM users WHERE user_id=?", (ref,)).fetchone():
-                bonus = price * 15 / 100
+                bonus = price * REFERRAL_PERCENT / 100
                 post(db, ref, bonus, "ref", receipt="ref:" + q["token"])
     return sub, ref, bonus
 
@@ -3079,7 +3155,7 @@ async def run_order(bot, q, call=None):
         else:
             await tell_purchase(bot, uid, text, kb)
     if bonus:
-        await tell(bot, ref, f"🎉 Начислено {bonus:.2f} ₽ за оплату друга (15%).")
+        await tell(bot, ref, f"🎉 Начислено {bonus:.2f} ₽ за оплату друга ({REFERRAL_PERCENT}%).")
     await alert(bot, "sale", uid, f"{LABELS[q['kind']]} · {q['price']} ₽")
     return True
 
@@ -3910,8 +3986,10 @@ async def cb_ref_menu(call: CallbackQuery):
         "ref",
         f"👥 <b>Партнёрская программа Terrier VPN</b>\n\n"
         f"Приглашайте друзей по своей ссылке и получайте:\n"
-        f"• <b>+1 день подписки</b> сразу после того, как друг подпишется на канал @TerrierVpn;\n"
-        f"• <b>15% на баланс</b> с покупки и продления подписки друга!\n\n"
+        f"• <b>+{REFERRAL_DAYS} дня подписки</b> после того, как новый друг подпишется на канал @TerrierVpn;\n"
+        f"• <b>{REFERRAL_PERCENT}% на баланс</b> с покупки и продления подписки друга!\n\n"
+        "Если у вас есть активная платная подписка с LTE, продлим её без изменения лимита трафика. "
+        "Если её нет или у вас пробный период — начислим бонусные дни без LTE.\n\n"
         f"👤 Всего перешло: <b>{total_refs}</b> (подтвердили подписку: <b>{active_refs}</b>)\n"
         f"🔗 Ваша реферальная ссылка:\n<code>{ref_link}</code>",
         reply_markup=kb,
